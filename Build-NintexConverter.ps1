@@ -44701,11 +44701,11 @@ public sealed partial class PowerAppsYaml
             dflt = c.Kind == NxControlKind.DateTime ? "Now()" : "Today()";
         if (c.Kind is NxControlKind.Date or NxControlKind.DateTime && dflt is "Today()" or "Now()")
             dflt = $"If(frmMain.Mode = FormMode.New, {dflt}, {(form.Dataverse is not null ? (dflt == "Today()" ? "DateValue(ThisItem.'Created On')" : "ThisItem.'Created On'") : dflt == "Today()" ? "DateValue(ThisItem.Created)" : "ThisItem.Created")})";
-        var (variant, input, update, height) = Input(c, dflt, list: false);
+        var (variant, input, update, height) = Input(c, dflt!, list: false);
         if (input.Control == CheckBox) height -= 30;   // its label is its own (the card's title hides)
         var props = new List<(string, string)>
         {
-            ("DataField", "\"\""), ("Default", dflt is { Length: > 0 } ? dflt : "Blank()"), ("DisplayName", Str(c.Title)), ("Required", Required(c) ?? "false"), ("Update", update),
+            ("DataField", "\"\""), ("Default", dflt is { Length: > 0 } ? dflt : "Blank()"), ("DisplayName", Str(c.Title!)), ("Required", Required(c) ?? "false"), ("Update", update),
             ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", (height + (c.Help is { Length: > 0 } ? HelpH(c) : 0)).ToString(CultureInfo.InvariantCulture)),
         };
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
