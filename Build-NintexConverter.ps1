@@ -2827,6 +2827,8 @@ public sealed class Settings
     public string Publisher { get; set; } = "Nintex Converter";
     public string PublisherUniqueName { get; set; } = "NintexConverter";
     public string Prefix { get; set; } = "nxc";
+    /// <summary>(fix214) An existing publisher's option value prefix, when one from the environment was picked.</summary>
+    public int? OptionValuePrefix { get; set; }
     public string TargetEnvironment { get; set; } = "";
     public string EnvironmentUrl { get; set; } = "";
     public string EnvironmentId { get; set; } = "";
@@ -4762,9 +4764,63 @@ function go(step) {
   if (!reach(step)) return; S.page = step;
   if (step === "home") { S.hist = null; loadHistory(); }
   // Solutions change in the environment (an import, or someone's work in Power Apps): list them again each time.
-  if (step === "package" && S.pp?.signedIn && S.pp.environment) { S.sols = null; api("GET", "/api/pp/solutions").then(v => { S.sols = v; if (S.page === "package") render(); }).catch(() => { }); }
+  if ((step === "package" || step === "connect") && S.pp?.signedIn && S.pp.environment) loadSols(step);
   render(); window.scrollTo(0, 0);
 }
+// The environment's solutions and publishers (fix214: the publisher can be picked on Connect, as in SmartTool, not only on Package).
+function loadSols(step) {
+  S.sols = null; S.solsFailed = null;
+  api("GET", "/api/pp/solutions").then(v => { S.sols = v; if (!step || S.page === step) render(); })
+    .catch(e => { S.solsFailed = e.message || String(e); if (!step || S.page === step) render(); });
+}
+// One of the environment's publishers, or a new one: the picker, used on Connect (the default for this PC) and on Package.
+function pubBlock(o, p) {
+  const env = S.pp?.signedIn && S.pp.environment ? S.pp.environment.name : null;
+  const pubs = (S.sols?.publishers || []).filter(x => x.uniqueName && x.prefix);
+  const known = o.publisherUniqueName ? pubs.find(x => x.uniqueName.toLowerCase() === String(o.publisherUniqueName).toLowerCase()) : null;
+  // An existing publisher's name, prefix and option prefix are its own: kept in step, so the import can't be refused for a different prefix.
+  if (known) Object.assign(o, { publisher: known.name, publisherUniqueName: known.uniqueName, prefix: known.prefix, optionValuePrefix: known.optionValuePrefix ?? null });
+  const hint = !env ? `Sign in to Power Platform and choose an environment at the top to pick one of its publishers. Until then a new publisher is made from the boxes below.`
+    : S.solsFailed ? `The publishers in ${esc(env)} couldn't be read (${esc(S.solsFailed)}). <a class="lnk" data-act="loadSols">Try again</a>`
+    : !S.sols ? `Reading the publishers in ${esc(env)}…`
+    : known ? `${esc(known.name)} is already in ${esc(env)}: the apps, flows and columns get its prefix <b>${esc(known.prefix)}_</b>.`
+    : `A new publisher is made in ${esc(env)} with the first import, from the name, unique name and prefix below.`;
+  return `<div style="margin-top:14px"><label class="f">Publisher${env ? ` in ${esc(env)}` : ""}</label>
+      <select id="${p}PubSel" ${env && S.sols ? "" : "disabled"}>
+        <option value="__new" ${known ? "" : "selected"}>New publisher (name and prefix below)</option>
+        ${pubs.map(x => `<option value="${esc(x.uniqueName)}" ${known && known.uniqueName === x.uniqueName ? "selected" : ""}>${esc(x.name)} (${esc(x.uniqueName)}) · prefix ${esc(x.prefix)}</option>`).join("")}
+      </select>
+      <p class="small muted" style="margin:4px 0 0">${hint}</p></div>
+    <div class="grid" style="margin-top:10px">
+      <div><label class="f">Publisher name</label><input type="text" id="${p}Pub" value="${esc(o.publisher)}" ${known ? "readonly" : ""}></div>
+      <div><label class="f">Publisher unique name</label><input type="text" id="${p}PubU" value="${esc(o.publisherUniqueName)}" ${known ? "readonly" : ""}></div>
+      <div><label class="f">Prefix</label><input type="text" id="${p}Pre" value="${esc(o.prefix)}" ${known ? "readonly" : ""}></div>
+    </div>`;
+}
+// Wires the picker: <paramref name="changed"/> runs after each change (to save it).
+function wirePub(o, p, changed) {
+  const sel = $(p + "PubSel"); if (!sel) return;
+  sel.onchange = async () => {
+    if (sel.value === "__new") {
+      // A name and prefix no publisher in the environment has yet (edit them in the boxes).
+      const pubs = S.sols?.publishers || [];
+      let uniq = "NintexConverter", n = 2;
+      while (pubs.some(v => (v.uniqueName || "").toLowerCase() === uniq.toLowerCase())) uniq = "NintexConverter" + n++;
+      let pre = "nxc", k = 2;
+      while (pubs.some(v => (v.prefix || "").toLowerCase() === pre)) pre = "nxc" + k++;
+      Object.assign(o, { publisher: n > 2 ? `Nintex Converter ${n - 1}` : "Nintex Converter", publisherUniqueName: uniq, prefix: pre, optionValuePrefix: null });
+    } else {
+      const x = (S.sols?.publishers || []).find(v => v.uniqueName === sel.value); if (!x) return;
+      Object.assign(o, { publisher: x.name, publisherUniqueName: x.uniqueName, prefix: x.prefix, optionValuePrefix: x.optionValuePrefix ?? null });
+    }
+    await changed(); render();
+  };
+  for (const [id, k] of [["Pub", "publisher"], ["PubU", "publisherUniqueName"], ["Pre", "prefix"]]) {
+    const el = $(p + id); if (!el || el.readOnly) continue;
+    el.addEventListener("change", async () => { o[k] = el.value.trim(); if (k === "prefix") o.optionValuePrefix = null; await changed(); });
+  }
+}
+
 async function loadHistory() { try { S.hist = await api("GET", "/api/history"); } catch { S.hist = []; } if (S.page === "home") render(); }
 function renderNav() {
   const inRun = !["home", "view"].includes(S.page);
@@ -4789,7 +4845,7 @@ function renderNav() {
   $("envTop").onchange = async (ev) => {
     const e = (S.envs || []).find(x => x.url === ev.target.value); if (!e) return;
     S.pp = await api("PUT", "/api/pp/environment", e); S.sols = null; S.conns = {}; S.ip = null; S.settings.targetEnvironment = e.name;
-    if (S.page === "package") { go("package"); return; } render();
+    if (S.page === "package" || S.page === "connect") { go(S.page); return; } render();
   };
 }
 function render() {
@@ -4893,6 +4949,10 @@ function pConnect(m) {
       <div><label class="f">Flows after import</label><select id="flowsOn"><option value="false">Off until tested (recommended)</option><option value="true">Turned on</option></select></div>
     </div>
   </div>
+  <div class="card"><h3 style="margin-top:0">Solution publisher</h3>
+    <p class="muted" style="margin-top:0">The publisher the solution is made under: one already in the environment, or a new one. Remembered on this PC for the next conversion; it can still be changed on Package.</p>
+    ${pubBlock(S.settings, "c")}
+  </div>
   <div class="bar"><span class="sp"></span><button class="pr" data-act="read" ${S.files.length ? "" : "disabled"}>Read files</button></div>`;
   $("flowsOn").value = String(S.flowsOn);
   const drop = $("drop");
@@ -4902,7 +4962,12 @@ function pConnect(m) {
   $("fileIn").onchange = (e) => addFiles([...e.target.files]);
   $("folderIn").onchange = (e) => addFiles([...e.target.files]);
   const keep = () => { S.siteUrl = $("siteUrl").value; S.listName = $("listName").value; S.flowsOn = $("flowsOn").value === "true"; };
-  m.querySelectorAll("input,select").forEach(el => el.addEventListener("change", keep));
+  ["siteUrl", "listName", "flowsOn"].forEach(id => $(id).addEventListener("change", keep));
+  wirePub(S.settings, "c", async () => {
+    S.settings = await api("PUT", "/api/settings", S.settings);
+    // A conversion already under way takes the new choice too (unless it goes into an existing solution, which has its own).
+    if (S.solution && S.solution.mode !== "existing") Object.assign(S.solution, { publisher: S.settings.publisher, publisherUniqueName: S.settings.publisherUniqueName, prefix: S.settings.prefix, optionValuePrefix: S.settings.optionValuePrefix ?? null });
+  });
 }
 async function refreshPP() { try { S.pp = await api("GET", "/api/pp/status"); } catch { S.pp = { signedIn: false }; } }
 const OK_EXT = /\.(nfp|nwf|nwp|xml|json|zip)$/i;
@@ -5096,14 +5161,10 @@ function pPackage(m) {
       ? (S.sols ? `<div style="margin-top:14px"><label class="f">Solution in ${esc(S.pp.environment.name)}</label><select id="solSel"><option value="">Choose a solution…</option>${S.sols.solutions.map(x => `<option value="${esc(x.uniqueName)}" ${x.uniqueName === so.uniqueName ? "selected" : ""}>${esc(x.displayName)} (${esc(x.uniqueName)}) · ${esc(x.version)} · ${esc(x.publisher)}</option>`).join("")}</select></div>`
         : `<p style="margin-top:14px"><a class="lnk" data-act="loadSols">Load the solutions in ${esc(S.pp.environment.name)}</a></p>`)
       : `<p class="small muted" style="margin-top:14px">Sign in and choose an environment at the top to pick the solution from a list.</p>`) : ""}
-    ${so.mode !== "existing" && S.pp?.signedIn && S.pp.environment ? (S.sols ? `<div style="margin-top:14px"><label class="f">Publisher in ${esc(S.pp.environment.name)} (optional)</label><select id="pubSel"><option value="">Keep the publisher below</option>${S.sols.publishers.map(x => `<option value="${esc(x.uniqueName)}">${esc(x.name)} (${esc(x.uniqueName)}) · prefix ${esc(x.prefix)}</option>`).join("")}</select></div>`
-      : `<p style="margin-top:14px"><a class="lnk" data-act="loadSols">Use a publisher from ${esc(S.pp.environment.name)}</a></p>`) : ""}
+    ${so.mode !== "existing" ? pubBlock(so, "k") : `<dl class="facts" style="margin-top:14px"><dt>Publisher</dt><dd>${so.publisher ? `${esc(so.publisher)}${so.publisherUniqueName ? ` (${esc(so.publisherUniqueName)})` : ""} · prefix ${esc(so.prefix)}` : "the chosen solution's"}</dd></dl>`}
     <div class="grid" style="margin-top:14px">
       <div><label class="f">Solution unique name ${so.mode === "existing" ? "(its exact name)" : ""}</label><input type="text" id="uniq" placeholder="CapitalProjects" value="${esc(so.uniqueName)}"></div>
       <div><label class="f">Display name</label><input type="text" id="disp" placeholder="Capital projects" value="${esc(so.displayName)}"></div>
-      <div><label class="f">Publisher</label><input type="text" id="pub" value="${esc(so.publisher)}"></div>
-      <div><label class="f">Publisher unique name</label><input type="text" id="pubu" value="${esc(so.publisherUniqueName)}"></div>
-      <div><label class="f">Prefix</label><input type="text" id="prefix" value="${esc(so.prefix)}"></div>
       <div><label class="f">Version ${so.mode === "existing" ? "(higher than the one in the environment)" : ""}</label><input type="text" id="ver" value="${esc(so.version)}"></div>
     </div>
     <label class="chk" style="margin-top:10px"><input type="checkbox" id="share" ${so.sharedConnectionReferences ? "checked" : ""}><span>Share connection references between solutions <span class="muted small">(one sign-in per connector)</span></span></label>
@@ -5113,17 +5174,16 @@ function pPackage(m) {
   <div class="bar"><button data-go="compare">Back</button><span class="sp"></span><button class="pr" data-act="build">Approve and build package</button></div>`;
   m.querySelectorAll("[data-gap]").forEach(el => el.onchange = () => sg.accepted[el.dataset.gap] = el.checked);
   m.querySelectorAll("[data-check]").forEach(el => el.onchange = () => { sg.checks = sg.checks.filter(c => c !== el.dataset.check); if (el.checked) sg.checks.push(el.dataset.check); });
-  const keep = () => { sg.owner = $("owner").value; sg.comment = $("comment").value; Object.assign(so, { uniqueName: $("uniq").value.trim(), displayName: $("disp").value.trim(), publisher: $("pub").value.trim(), publisherUniqueName: $("pubu").value.trim(), prefix: $("prefix").value.trim(), version: $("ver").value.trim(), sharedConnectionReferences: $("share").checked, bringCalledWorkflows: $("called").checked }); };
-  m.querySelectorAll("input").forEach(el => el.addEventListener("change", keep));
+  const keep = () => { sg.owner = $("owner").value; sg.comment = $("comment").value; Object.assign(so, { uniqueName: $("uniq").value.trim(), displayName: $("disp").value.trim(), version: $("ver").value.trim(), sharedConnectionReferences: $("share").checked, bringCalledWorkflows: $("called").checked }); };
+  ["owner", "comment", "uniq", "disp", "ver", "share", "called"].forEach(id => $(id).addEventListener("change", keep));
+  wirePub(so, "k", async () => { });
   const ss = $("solSel");
   if (ss) ss.onchange = () => {
     const x = S.sols.solutions.find(v => v.uniqueName === ss.value); if (!x) return;
     const v = (x.version || "1.0.0.0").split(".").map(Number); while (v.length < 4) v.push(0); v[3] += 1;
-    Object.assign(so, { uniqueName: x.uniqueName, displayName: x.displayName, publisher: x.publisher, publisherUniqueName: x.publisherUniqueName, prefix: x.prefix, version: v.join(".") });
+    Object.assign(so, { uniqueName: x.uniqueName, displayName: x.displayName, publisher: x.publisher, publisherUniqueName: x.publisherUniqueName, prefix: x.prefix, optionValuePrefix: x.optionValuePrefix ?? null, version: v.join(".") });
     render();
   };
-  const ps = $("pubSel");
-  if (ps) ps.onchange = () => { const x = S.sols.publishers.find(v => v.uniqueName === ps.value); if (!x) return; Object.assign(so, { publisher: x.name, publisherUniqueName: x.uniqueName, prefix: x.prefix }); render(); };
 }
 
 // ---------------------------------------------------------------- 7 Deploy and test
@@ -5306,7 +5366,7 @@ const ACT = {
   },
   signout: async () => { document.querySelector(".acctm")?.removeAttribute("open"); S.pp = await api("POST", "/api/pp/signout"); S.envs = null; S.sols = null; render(); },
   loadEnvs: async () => { document.querySelector(".acctm")?.removeAttribute("open"); S.envs = await busy("Loading your environments…", () => api("GET", "/api/pp/environments")); render(); },
-  loadSols: async () => { S.sols = await busy("Loading solutions and publishers…", () => api("GET", "/api/pp/solutions")); render(); },
+  loadSols: async () => { S.solsFailed = null; S.sols = await busy("Loading solutions and publishers…", () => api("GET", "/api/pp/solutions")); render(); },
   openUrl: async (a) => { await api("POST", "/api/open-url", { url: a.dataset.url }); },
   importNow: async (a) => {
     readImportForm();
@@ -5387,7 +5447,7 @@ const ACT = {
     if (!r.items.length) { render(); showErr(new Error("No Nintex form or workflow was found in these files. Export them from Nintex (Export, or Save as snippet) and try again.")); return; }
     if (!S.solution) {
       const first = (r.items[0]?.name || "NintexConversion").replace(/[^A-Za-z0-9]/g, "");
-      S.solution = { mode: "new", uniqueName: (/^[A-Za-z]/.test(first) ? first : (first ? "N" + first : "")).slice(0, 40) || "NintexConversion", displayName: r.items[0]?.name || "Nintex conversion", publisher: S.settings.publisher, publisherUniqueName: S.settings.publisherUniqueName, prefix: S.settings.prefix, version: "1.0.0.1", sharedConnectionReferences: true, bringCalledWorkflows: true };
+      S.solution = { mode: "new", uniqueName: (/^[A-Za-z]/.test(first) ? first : (first ? "N" + first : "")).slice(0, 40) || "NintexConversion", displayName: r.items[0]?.name || "Nintex conversion", publisher: S.settings.publisher, publisherUniqueName: S.settings.publisherUniqueName, prefix: S.settings.prefix, optionValuePrefix: S.settings.optionValuePrefix ?? null, version: "1.0.0.1", sharedConnectionReferences: true, bringCalledWorkflows: true };
     }
     go("pick");
   },
@@ -5444,16 +5504,25 @@ $("btnSettings").onclick = () => {
   const s = S.settings;
   $("dlgIn").innerHTML = `<h2 style="font-size:18px">Settings</h2><p class="lead">Saved on this PC.</p>
     <label class="f">Output folder (each conversion gets its own folder here)</label><input type="text" id="sOut" value="${esc(s.outputFolder)}">
-    <div class="grid" style="margin-top:12px"><div><label class="f">Default publisher</label><input type="text" id="sPub" value="${esc(s.publisher)}"></div>
-      <div><label class="f">Publisher unique name</label><input type="text" id="sPubU" value="${esc(s.publisherUniqueName)}"></div>
-      <div><label class="f">Prefix</label><input type="text" id="sPre" value="${esc(s.prefix)}"></div>
-      <div><label class="f">Tenant (optional)</label><input type="text" id="sTen" placeholder="Blank = any work account" value="${esc(s.tenant === "organizations" ? "" : s.tenant)}"></div></div>
+    <h3 style="margin:16px 0 0">Default publisher</h3>
+    ${pubBlock(s, "s")}
+    <div class="grid" style="margin-top:12px"><div><label class="f">Tenant (optional)</label><input type="text" id="sTen" placeholder="Blank = any work account" value="${esc(s.tenant === "organizations" ? "" : s.tenant)}"></div></div>
     <div class="bar"><button id="sQuit" title="Stops the app (use it when the pages are open in a browser)">Quit Nintex Converter</button><span class="sp"></span><button id="sCancel">Cancel</button><button class="pr" id="sSave">Save</button></div>`;
   $("dlg").showModal();
+  // The picker in the dialog: a pick refills its boxes in place (the dialog isn't drawn again by render()).
+  const sSel = $("sPubSel");
+  if (sSel) sSel.onchange = () => {
+    const x = (S.sols?.publishers || []).find(v => v.uniqueName === sSel.value);
+    const ro = !!x;
+    if (x) { $("sPub").value = x.name; $("sPubU").value = x.uniqueName; $("sPre").value = x.prefix; s.optionValuePrefix = x.optionValuePrefix ?? null; }
+    else { s.optionValuePrefix = null; if (S.sols?.publishers?.some(v => v.uniqueName === $("sPubU").value)) $("sPubU").value = String($("sPub").value || "NintexConverter").replace(/[^A-Za-z0-9]/g, "") + "New"; }
+    ["sPub", "sPubU", "sPre"].forEach(id => $(id).readOnly = ro);
+  };
+  if (!S.sols && S.pp?.signedIn && S.pp.environment) api("GET", "/api/pp/solutions").then(v => { S.sols = v; }).catch(() => { });
   $("sCancel").onclick = () => $("dlg").close();
   $("sQuit").onclick = async () => { await api("POST", "/api/quit").catch(() => { }); document.body.innerHTML = '<main style="padding:40px"><h2>Nintex Converter has stopped.</h2><p class="lead">You can close this page.</p></main>'; };
   $("sSave").onclick = async () => {
-    S.settings = await api("PUT", "/api/settings", { ...s, outputFolder: $("sOut").value.trim() || s.outputFolder, publisher: $("sPub").value.trim(), publisherUniqueName: $("sPubU").value.trim(), prefix: $("sPre").value.trim(), tenant: $("sTen").value.trim() || "organizations" });
+    S.settings = await api("PUT", "/api/settings", { ...s, outputFolder: $("sOut").value.trim() || s.outputFolder, publisher: $("sPub").value.trim(), publisherUniqueName: $("sPubU").value.trim(), prefix: $("sPre").value.trim(), optionValuePrefix: s.optionValuePrefix ?? null, tenant: $("sTen").value.trim() || "organizations" });
     S.envs = null;
     await refreshPP();
     $("dlg").close(); render();
@@ -45249,7 +45318,9 @@ public sealed partial class PowerAppsYaml
             foreach (var k in cards) deepest[k] = Math.Max(deepest.GetValueOrDefault(k), Math.Min(depth, MaxBorderDepth));
         foreach (var (k, d) in deepest)
         {
-            if (d < 1 || !byName.TryGetValue(k, out var y) || y.Children.Any(x => x.Name.StartsWith("hdr_", StringComparison.Ordinal))) continue;
+            // (fix205: a nested group's own top and foot lines stay where its sides are: moved in with the fields, they stood
+            // apart from the sides, a line by itself beside the files and other fields.)
+            if (d < 1 || k.StartsWith("gtop_", StringComparison.Ordinal) || k.StartsWith("gend_", StringComparison.Ordinal) || !byName.TryGetValue(k, out var y) || y.Children.Any(x => x.Name.StartsWith("hdr_", StringComparison.Ordinal))) continue;
             var shift = 8 * d;
             foreach (var x in y.Children)
             {
@@ -45276,6 +45347,29 @@ public sealed partial class PowerAppsYaml
                 }
                 Line(inRow[0], true);
                 Line(inRow[^1], false);
+                // (fix205) The cards of a row as tall as its tallest shown one: Studio gives a row the tallest card's height,
+                // and a shorter first or last card's side stopped short of it (gaps in the box's sides by a taller neighbour).
+                if (inRow.Count > 1 && inRow.All(byName.ContainsKey))
+                {
+                    var before = inRow.ToDictionary(k => k, k => byName[k].Props.FirstOrDefault(p => p.Item1 == "Height").Item2 ?? "0");
+                    string H(Y k, bool own)
+                    {
+                        var h = before[k.Name];
+                        if (own) return h;
+                        var shown = k.Props.FirstOrDefault(p => p.Item1 == "Visible").Item2;
+                        var hx = Regex.Replace(h, @"\bSelf\.", k.Name + ".");
+                        return shown is null or "true" ? $"({hx})" : $"If({k.Name}.Visible, {hx}, 0)";
+                    }
+                    var originals = inRow.Select(k => byName[k]).ToList();
+                    var heights = originals.Select(k => (k, own: H(k, true))).ToList();
+                    if (heights.All(x => !x.own.Contains("Max(Parent", StringComparison.Ordinal)))
+                        foreach (var (k, own) in heights)
+                        {
+                            var others = originals.Where(o => o != k).Select(o => H(o, false)).ToList();
+                            var hi = k.Props.FindIndex(p => p.Item1 == "Height");
+                            if (hi >= 0) k.Props[hi] = ("Height", $"Max({own}, {string.Join(", ", others)})");
+                        }
+                }
                 // Responsive, a narrow screen puts each card on its own row: the others get their sides then.
                 if (Responsive)
                     foreach (var k in inRow)
@@ -45310,6 +45404,10 @@ public sealed partial class PowerAppsYaml
             var xi = k.Props.FindIndex(p => p.Item1 == "X"); if (xi >= 0) k.Props[xi] = ("X", inset.ToString(CultureInfo.InvariantCulture));
             var wi = k.Props.FindIndex(p => p.Item1 == "Width"); if (wi >= 0) k.Props[wi] = ("Width", $"Parent.Width - {2 * inset}");
         }
+        // (fix205) The bar's edge in the box's own line: its sides met a bar edged in another grey, so the box looked open at
+        // the top.
+        var bci = hdr.Props.FindIndex(p => p.Item1 == "BorderColor");
+        if (bci >= 0) hdr.Props[bci] = ("BorderColor", BorderLine);
         if (bar.Children.FirstOrDefault(k => k.Name.StartsWith("chev_", StringComparison.Ordinal)) is { } chev && chev.Props.FindIndex(p => p.Item1 == "X") is var ci and >= 0)
             chev.Props[ci] = ("X", (inset + 12).ToString(CultureInfo.InvariantCulture));
         string? P(string k) => hdr.Props.FirstOrDefault(p => p.Item1 == k).Item2;
@@ -45706,6 +45804,24 @@ public sealed partial class PowerAppsYaml
             var di = card.Props.FindIndex(p => p.Item1 == "DisplayMode");
             var dm = di >= 0 ? card.Props[di].Item2 : "Parent.DisplayMode";
             if (!dm.Contains("Parent.DisplayMode", StringComparison.Ordinal)) continue;
+            // (fix205) The files' card stays as the form is (a card in View mode takes no presses: the files' names didn't open
+            // in an item opened to read); its parts tell reading by the form's own (Edit with varRead) instead.
+            if (card.Children.Any(k => k.Name.StartsWith("attview_", StringComparison.Ordinal)))
+            {
+                void Read(Y y)
+                {
+                    for (var i = 0; i < (y.Props?.Count ?? 0); i++)
+                        y.Props![i] = (y.Props[i].Item1, y.Props[i].Item2
+                            .Replace("Parent.DisplayMode = DisplayMode.View", $"(Parent.DisplayMode = DisplayMode.View || {Reading})")
+                            .Replace("Parent.DisplayMode <> DisplayMode.View", $"(Parent.DisplayMode <> DisplayMode.View && !{Reading})")
+                            .Replace("Self.DisplayMode = DisplayMode.View", $"(Self.DisplayMode = DisplayMode.View || {Reading})"));
+                    foreach (var k in y.Children ?? new()) Read(k);
+                }
+                foreach (var k in card.Children) Read(k);
+                var hi = card.Props.FindIndex(p => p.Item1 == "Height");
+                if (hi >= 0) card.Props[hi] = ("Height", card.Props[hi].Item2.Replace("Self.DisplayMode = DisplayMode.View", $"(Self.DisplayMode = DisplayMode.View || {Reading})"));
+                continue;
+            }
             var now = dm.Replace("Parent.DisplayMode", $"If({Reading}, DisplayMode.View, Parent.DisplayMode)");
             if (di >= 0) card.Props[di] = ("DisplayMode", now); else card.Props.Add(("DisplayMode", now));
         }
@@ -46799,7 +46915,7 @@ public sealed partial class PowerAppsYaml
         else if (Boxes(c))
         {
             // (In a text column too, the parts that aren't choices: fix194, "A;Custom" lost "Custom" on save.)
-            def = MultiColumn(c) ? $"Coalesce(First(Filter(ThisItem.{col}, !(Value in {known}))).Value, \"\")" : list && col is not null ? $"Concat(Filter(Split(Coalesce(Text(ThisItem.{col}), \"\"), \";\"), !IsBlank(Value) && !(Value in {known})), Value, \";\")" : "\"\"";
+            def = MultiColumn(c) ? $"Coalesce(First(Filter(ThisItem.{col}, !IsBlank(Value) && !(Value in {known}))).Value, \"\")" : list && col is not null ? $"Concat(Filter(Split(Coalesce(Text(ThisItem.{col}), \"\"), \";\"), !IsBlank(Value) && !(Value in {known})), Value, \";\")" : "\"\"";
             update = r.Update;   // (Ticked has the typed text)
         }
         else
@@ -46971,10 +47087,16 @@ public sealed partial class PowerAppsYaml
             row.Children.Insert(oi + 1, new Y($"fill_{n}", TextInput, Props: new()
             {
                 ("Default", fillIns[n].Default), ("HintText", Str(fillIns[n].Hint)), ("Width", fw.ToString(CultureInfo.InvariantCulture)), ("FillPortions", "0"),
-                ("Height", Compact ? "28" : "32"), ("Size", Compact ? NxFont : "13"), ("DisplayMode", "If(Parent.DisplayMode = DisplayMode.View, DisplayMode.Disabled, Parent.DisplayMode)"),
-                ("Visible", shown), ("AlignInContainer", "AlignInContainer.Center"),
+                ("Height", Compact ? "28" : "30"), ("Size", Compact ? NxFont : "13"), ("DisplayMode", "If(Parent.DisplayMode = DisplayMode.View, DisplayMode.Disabled, Parent.DisplayMode)"),
+                ("Visible", shown), ("AlignInContainer", "AlignInContainer.Center"), ("BorderThickness", "1"),
             }));
             row.Props[row.Props.FindIndex(p => p.Item1 == "Height")] = ("Height", $"If({wraps}, {rh0 + line}, {rh0})");
+            // (fix205) Room round the box so its border isn't cut off where it starts a line (top and left were missing).
+            foreach (var (k, v) in new[] { ("PaddingLeft", "2"), ("PaddingTop", "1") })
+            {
+                var pi = row.Props.FindIndex(p => p.Item1 == k);
+                if (pi >= 0) row.Props[pi] = (k, v); else row.Props.Add((k, v));
+            }
             // (The card was made with room for a box under the row: that room goes, and comes back only as the wrapped line.)
             foreach (var k in card.Children.Where(k => k != row && int.TryParse(Get(k, "Y"), out var ky) && ky >= top))
             {
@@ -47108,7 +47230,7 @@ public sealed partial class PowerAppsYaml
                 if (other)
                 {
                     var known = ChoiceItems(c);
-                    var custom = MultiColumn(c) ? $"!IsEmpty(Filter(ThisItem.{col}, !(Value in {known})))" : $"!IsEmpty(Filter({picked}, !IsBlank(Value) && !(Value in {known})))";
+                    var custom = MultiColumn(c) ? $"!IsEmpty(Filter(ThisItem.{col}, !IsBlank(Value) && !(Value in {known})))" : $"!IsEmpty(Filter({picked}, !IsBlank(Value) && !(Value in {known})))";
                     boxes.Add(new Y($"chk_{n}_other", CheckBox, Props: new()
                     {
                         ("Text", Str(c.FillInHint ?? "Other")), ("Default", custom), ("Width", c.Inline ? widths[^1].ToString(CultureInfo.InvariantCulture) : "Parent.Width"), ("FillPortions", "0"),
