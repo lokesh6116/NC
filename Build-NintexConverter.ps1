@@ -2080,6 +2080,188 @@ public sealed class PowerPlatform
         }
     }
 
+    // ------------------------------------------------------------------ SharePoint (fix215)
+
+    /// <summary>
+    /// Signs in to SharePoint in a window of the app (Microsoft's own sign-in page, single sign-on, MFA) and returns that
+    /// session's cookies; null when closed. Set by the app window; without one (pages in the browser) SharePoint is read with
+    /// the Power Platform sign-in's token, which only works with a sign-in app allowed to read SharePoint.
+    /// </summary>
+    public Func<Uri, Task<System.Net.CookieContainer?>>? SharePointSignIn { get; set; }
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Net.CookieContainer> _spCookies = new(StringComparer.OrdinalIgnoreCase);
+    readonly SemaphoreSlim _spSignIn = new(1, 1);
+
+    static bool IsSharePoint(Uri u) => u.Scheme == "https" && (u.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
+        || u.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// A GET to SharePoint as the person: with their SharePoint session's cookies (signed in once per tenant in the app's
+    /// window, fix215: Microsoft's sample sign-in app the app uses for Power Platform may not read SharePoint, so "your account
+    /// can't read that site" came back for a site the person can open), else with the sign-in's token.
+    /// </summary>
+    async Task<(HttpResponseMessage? Res, string? Why)> SpGet(Uri url, bool json, long? bytes = null, bool interactive = true)
+    {
+        HttpRequestMessage Req()
+        {
+            var r = new HttpRequestMessage(HttpMethod.Get, url);
+            if (json) r.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
+            if (bytes is { } b) r.Headers.Range = new RangeHeaderValue(0, b - 1);
+            return r;
+        }
+        static bool Refused(HttpResponseMessage r) => r.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+            || r.RequestMessage?.RequestUri?.Host.Contains("login.", StringComparison.OrdinalIgnoreCase) == true;
+        async Task<HttpResponseMessage?> WithCookies(System.Net.CookieContainer jar)
+        {
+            using var h = new HttpClientHandler { CookieContainer = jar, UseCookies = true, AllowAutoRedirect = true };
+            using var c = new HttpClient(h, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) };
+            var r = await c.SendAsync(Req(), HttpCompletionOption.ResponseContentRead);
+            if (Refused(r)) { r.Dispose(); return null; }
+            return r;
+        }
+        var tenant = Tenant(url.Host);
+        try
+        {
+            if (_spCookies.TryGetValue(tenant, out var jar0) && await WithCookies(jar0) is { } r0) return (r0, null);
+            _spCookies.TryRemove(tenant, out _);
+            // The token: only with an app the organization allows to read SharePoint (one set in Settings, not Microsoft's sample).
+            if (_store.Settings.ClientId != Settings.DefaultClientId || SharePointSignIn is null)
+            {
+                try
+                {
+                    var app = await App();
+                    _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
+                    if (_account is not null)
+                    {
+                        var req = Req();
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await Token([url.GetLeftPart(UriPartial.Authority) + "/.default"]));
+                        var r1 = await Http.SendAsync(req);
+                        if (!Refused(r1) || SharePointSignIn is null) return (r1, null);
+                        r1.Dispose();
+                    }
+                    else if (SharePointSignIn is null) return (null, "sign in at the top of the window first");
+                }
+                catch (Exception e) when (SharePointSignIn is not null && e is not OperationCanceledException) { }
+            }
+            if (SharePointSignIn is null || !interactive) return (null, "sign in to SharePoint first (Load the site's lists on Connect)");
+            await _spSignIn.WaitAsync();
+            try
+            {
+                if (!_spCookies.ContainsKey(tenant))
+                {
+                    var site = new Uri(url.GetLeftPart(UriPartial.Authority) + (System.Text.RegularExpressions.Regex.Match(url.AbsolutePath, @"^/(sites|teams)/[^/]+", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } m ? m.Value : "/"));
+                    var jar = await SharePointSignIn(site);
+                    if (jar is null) return (null, "the SharePoint sign-in was closed");
+                    _spCookies[tenant] = jar;
+                }
+            }
+            finally { _spSignIn.Release(); }
+            var r2 = await WithCookies(_spCookies[tenant]);
+            return r2 is null ? (null, "your account can't read that site (signed in to SharePoint, and it still refused)") : (r2, null);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
+    }
+
+    static string Tenant(string host) => System.Text.RegularExpressions.Regex.Replace(host.ToLowerInvariant(), @"-(my|admin)\.sharepoint", ".sharepoint");
+
+    static string? SiteOf(string siteUrl, out Uri site)
+    {
+        site = null!;
+        if (!Uri.TryCreate(siteUrl.Trim().TrimEnd('/'), UriKind.Absolute, out var u) || !IsSharePoint(u)) return "that isn't a SharePoint Online site address";
+        site = u; return null;
+    }
+
+    static string Answer(HttpResponseMessage res, string notFound) => res.StatusCode switch
+    {
+        System.Net.HttpStatusCode.NotFound => notFound,
+        System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that site",
+        _ => $"SharePoint answered {(int)res.StatusCode}",
+    };
+
+    /// <summary>(fix215) A site's lists and libraries people use (not hidden, not the catalogs), by title, for Connect's list picker.</summary>
+    public async Task<(List<string>? Lists, string? Why)> Lists(string siteUrl)
+    {
+        if (SiteOf(siteUrl, out var site) is { } bad) return (null, bad);
+        var (res, why) = await SpGet(new Uri($"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists?$select=Title,Hidden,IsCatalog,BaseTemplate&$filter=Hidden eq false&$top=5000"), json: true);
+        if (res is null) return (null, why);
+        using (res)
+        {
+            if (!res.IsSuccessStatusCode) return (null, Answer(res, "no site at that address"));
+            try
+            {
+                var lists = (JsonNode.Parse(await res.Content.ReadAsStringAsync())?["value"] as JsonArray ?? new())
+                    .Where(x => x?["IsCatalog"]?.GetValue<bool>() != true && (int?)x?["BaseTemplate"] is not (109 or 115 or 116 or 119 or 121 or 122 or 123 or 124 or 130 or 851 or 10099))
+                    .Select(x => (string?)x?["Title"]).Where(t => t is { Length: > 0 }).Select(t => t!).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
+                return (lists, null);
+            }
+            catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException) { return (null, "SharePoint's answer wasn't a list of lists (signed in?)"); }
+        }
+    }
+
+    /// <summary>(fix215) A list's title by its ID.</summary>
+    public async Task<(string? Title, string? Why)> ListTitle(string siteUrl, string listId)
+    {
+        if (!Guid.TryParse(listId.Trim('{', '}'), out var id)) return (null, "the list ID isn't a GUID");
+        if (SiteOf(siteUrl, out var site) is { } bad) return (null, bad);
+        var (res, why) = await SpGet(new Uri($"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists(guid'{id}')?$select=Title"), json: true);
+        if (res is null) return (null, why);
+        using (res)
+        {
+            if (!res.IsSuccessStatusCode) return (null, Answer(res, $"no list with that ID on {site.AbsoluteUri} (is it the right site?)"));
+            try { return ((string?)JsonNode.Parse(await res.Content.ReadAsStringAsync())?["Title"] is { Length: > 0 } t ? t : null, "SharePoint gave no title"); }
+            catch (System.Text.Json.JsonException) { return (null, "SharePoint's answer wasn't JSON"); }
+        }
+    }
+
+    /// <summary>(fix215) A picture's own size from its first bytes (SharePoint as the person, other https addresses as they are).</summary>
+    public async Task<(int W, int H)?> ImageSize(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.Scheme != "https") return null;
+        try
+        {
+            HttpResponseMessage? res;
+            if (IsSharePoint(u)) (res, _) = await SpGet(u, json: false, bytes: 512 * 1024);
+            else { var req = new HttpRequestMessage(HttpMethod.Get, u); req.Headers.Range = new RangeHeaderValue(0, 512 * 1024 - 1); res = await Http.SendAsync(req); }
+            if (res is null) return null;
+            using (res)
+            {
+                if (!res.IsSuccessStatusCode) return null;
+                var b = await res.Content.ReadAsByteArrayAsync();
+                return Toolkit.Core.Nintex.NxImageSize.Read(b.Length > 512 * 1024 ? b[..(512 * 1024)] : b);
+            }
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException) { return null; }
+    }
+
+    /// <summary>A list's columns (the columns file's JSON), read from SharePoint as the person (fix182).</summary>
+    public async Task<(byte[]? Json, string? Why)> ListColumns(string siteUrl, string list)
+    {
+        if (SiteOf(siteUrl, out var site) is { } bad) return (null, bad);
+        var url = $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists/getbytitle('{Uri.EscapeDataString(list.Replace("'", "''"))}')/fields?$filter=Hidden%20eq%20false&$select=InternalName,EntityPropertyName,StaticName,Title,TypeAsString,Required,ReadOnlyField,RichText,Choices&$top=500";
+        var (res, why) = await SpGet(new Uri(url), json: true);
+        if (res is null) return (null, why);
+        using (res)
+        {
+            if (!res.IsSuccessStatusCode) return (null, Answer(res, $"SharePoint has no list “{list}” on {site.AbsoluteUri}"));
+            try
+            {
+                var fields = JsonNode.Parse(await res.Content.ReadAsStringAsync())?["value"]?.AsArray() ?? new JsonArray();
+                var outFields = new JsonArray();
+                foreach (var f in fields.OfType<JsonObject>())
+                    outFields.Add(new JsonObject
+                    {
+                        ["InternalName"] = f["InternalName"]?.DeepClone(), ["EntityPropertyName"] = f["EntityPropertyName"]?.DeepClone(), ["StaticName"] = f["StaticName"]?.DeepClone(),
+                        ["Title"] = f["Title"]?.DeepClone(), ["TypeAsString"] = f["TypeAsString"]?.DeepClone(), ["Required"] = f["Required"]?.DeepClone(),
+                        ["ReadOnly"] = f["ReadOnlyField"]?.DeepClone(), ["RichText"] = f["RichText"]?.DeepClone(),
+                        ["Choices"] = f["Choices"] is JsonArray ca ? ca.DeepClone() : f["Choices"]?["results"] is JsonArray cr ? cr.DeepClone() : new JsonArray(),
+                    });
+                if (outFields.Count == 0) return (null, "SharePoint listed no columns");
+                var doc = new JsonObject { ["list"] = list, ["site"] = site.AbsoluteUri, ["fields"] = outFields };
+                return (Encoding.UTF8.GetBytes(doc.ToJsonString()), null);
+            }
+            catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException) { return (null, "SharePoint's answer wasn't JSON (signed in?)"); }
+        }
+    }
+
     // ------------------------------------------------------------------ environments, solutions
 
     /// <summary>The environments the user can open. Commercial and US Government (GCC) are both looked up, so nobody has to
@@ -2406,161 +2588,9 @@ public sealed class PowerPlatform
 
     // ------------------------------------------------------------------ a list's columns (fix182)
 
-    /// <summary>
-    /// A SharePoint list's columns read with the signed-in account (its internal names, types, choices, rich text), as
-    /// Export-ListColumns.ps1 writes them, so a form is bound to the list's real columns without running the script: a
-    /// form whose column names or kinds differ from the list's opened its items with "Could not find field" and "JSON
-    /// parsing error". Null with the reason when it can't be read.
-    /// </summary>
-    /// <summary>(fix215) A picture's own size: its first bytes read (SharePoint with the signed-in account, other https addresses
-    /// as they are), at most 10 seconds; null when it can't be read.</summary>
-    public async Task<(int W, int H)?> ImageSize(string url)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.Scheme != "https") return null;
-        using var req = new HttpRequestMessage(HttpMethod.Get, u);
-        req.Headers.Range = new RangeHeaderValue(0, 512 * 1024 - 1);
-        if (u.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                var app = await App();
-                _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
-                if (_account is null) return null;
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await Token([u.GetLeftPart(UriPartial.Authority) + "/.default"]));
-            }
-            catch (Exception) { return null; }
-        }
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-            if (!res.IsSuccessStatusCode) return null;
-            await using var st = await res.Content.ReadAsStreamAsync(cts.Token);
-            var buf = new byte[512 * 1024];
-            var n = 0;
-            while (n < buf.Length && await st.ReadAsync(buf.AsMemory(n), cts.Token) is var r and > 0) n += r;
-            return Toolkit.Core.Nintex.NxImageSize.Read(buf[..n]);
-        }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException) { return null; }
-    }
 
-    /// <summary>(fix215) A site's lists and libraries people use (not hidden, not the catalogs), by title, for Connect's list picker.</summary>
-    public async Task<(List<string>? Lists, string? Why)> Lists(string siteUrl)
-    {
-        if (!Uri.TryCreate(siteUrl.Trim().TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
-            && !site.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) && !site.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
-            return (null, "that isn't a SharePoint Online site address");
-        string token;
-        try
-        {
-            var app = await App();
-            _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
-            if (_account is null) return (null, "sign in at the top of the window first");
-            token = await Token([site.GetLeftPart(UriPartial.Authority) + "/.default"]);
-        }
-        catch (Exception e) { return (null, Friendly(e)); }
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists?$select=Title,Hidden,IsCatalog,BaseTemplate&$filter=Hidden eq false&$top=5000");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
-        try
-        {
-            using var res = await Http.SendAsync(req);
-            var text = await res.Content.ReadAsStringAsync();
-            if (!res.IsSuccessStatusCode)
-                return (null, res.StatusCode switch
-                {
-                    System.Net.HttpStatusCode.NotFound => "no site at that address",
-                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that site",
-                    _ => $"SharePoint answered {(int)res.StatusCode}",
-                });
-            var lists = (JsonNode.Parse(text)?["value"] as JsonArray ?? new())
-                .Where(x => x?["IsCatalog"]?.GetValue<bool>() != true && (int?)x?["BaseTemplate"] is not (109 or 115 or 116 or 119 or 121 or 122 or 123 or 124 or 130 or 851 or 10099))
-                .Select(x => (string?)x?["Title"]).Where(t => t is { Length: > 0 }).Select(t => t!).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
-            return (lists, null);
-        }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
-    }
 
-    /// <summary>(fix215) A list's title by its ID, read from SharePoint with the signed-in account.</summary>
-    public async Task<(string? Title, string? Why)> ListTitle(string siteUrl, string listId)
-    {
-        if (!Guid.TryParse(listId.Trim('{', '}'), out var id)) return (null, "the list ID isn't a GUID");
-        if (!Uri.TryCreate(siteUrl.TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
-            && !site.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) && !site.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
-            return (null, "the site isn't a SharePoint Online address");
-        string token;
-        try
-        {
-            var app = await App();
-            _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
-            if (_account is null) return (null, "sign in at the top of the window first");
-            token = await Token([site.GetLeftPart(UriPartial.Authority) + "/.default"]);
-        }
-        catch (Exception e) { return (null, Friendly(e)); }
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists(guid'{id}')?$select=Title");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
-        try
-        {
-            using var res = await Http.SendAsync(req);
-            var text = await res.Content.ReadAsStringAsync();
-            if (!res.IsSuccessStatusCode)
-                return (null, res.StatusCode switch
-                {
-                    System.Net.HttpStatusCode.NotFound => $"no list with that ID on {site.AbsoluteUri} (is it the right site?)",
-                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that site (or the sign-in app may not read SharePoint in your organization)",
-                    _ => $"SharePoint answered {(int)res.StatusCode}",
-                });
-            return ((string?)JsonNode.Parse(text)?["Title"] is { Length: > 0 } t ? t : null, "SharePoint gave no title");
-        }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
-    }
 
-    public async Task<(byte[]? Json, string? Why)> ListColumns(string siteUrl, string list)
-    {
-        if (!Uri.TryCreate(siteUrl.TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
-            && !site.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) && !site.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
-            return (null, "the site isn't a SharePoint Online address");
-        string token;
-        try
-        {
-            var app = await App();
-            _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
-            if (_account is null) return (null, "sign in at the top of the window first");
-            token = await Token([site.GetLeftPart(UriPartial.Authority) + "/.default"]);
-        }
-        catch (Exception e) { return (null, Friendly(e)); }
-        var url = $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists/getbytitle('{Uri.EscapeDataString(list.Replace("'", "''"))}')/fields?$filter=Hidden%20eq%20false&$select=InternalName,EntityPropertyName,StaticName,Title,TypeAsString,Required,ReadOnlyField,RichText,Choices&$top=500";
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
-        try
-        {
-            using var res = await Http.SendAsync(req);
-            var text = await res.Content.ReadAsStringAsync();
-            if (!res.IsSuccessStatusCode)
-                return (null, res.StatusCode switch
-                {
-                    System.Net.HttpStatusCode.NotFound => $"SharePoint has no list “{list}” on {site.AbsoluteUri}",
-                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that list (or the sign-in app may not read SharePoint in your organization)",
-                    _ => $"SharePoint answered {(int)res.StatusCode}",
-                });
-            var fields = JsonNode.Parse(text)?["value"]?.AsArray() ?? new JsonArray();
-            var outFields = new JsonArray();
-            foreach (var f in fields.OfType<JsonObject>())
-                outFields.Add(new JsonObject
-                {
-                    ["InternalName"] = f["InternalName"]?.DeepClone(), ["EntityPropertyName"] = f["EntityPropertyName"]?.DeepClone(), ["StaticName"] = f["StaticName"]?.DeepClone(),
-                    ["Title"] = f["Title"]?.DeepClone(), ["TypeAsString"] = f["TypeAsString"]?.DeepClone(), ["Required"] = f["Required"]?.DeepClone(),
-                    ["ReadOnly"] = f["ReadOnlyField"]?.DeepClone(), ["RichText"] = f["RichText"]?.DeepClone(),
-                    ["Choices"] = f["Choices"] is JsonArray ca ? ca.DeepClone() : f["Choices"]?["results"] is JsonArray cr ? cr.DeepClone() : new JsonArray(),
-                });
-            if (outFields.Count == 0) return (null, "SharePoint listed no columns");
-            var doc = new JsonObject { ["list"] = list, ["site"] = site.AbsoluteUri, ["fields"] = outFields };
-            return (Encoding.UTF8.GetBytes(doc.ToJsonString()), null);
-        }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
-    }
 
     // ------------------------------------------------------------------ http
 
@@ -3232,6 +3262,9 @@ static class WindowHost
             win.Activate(); win.Topmost = true; win.Topmost = false; win.Focus();
         });
 
+        // (fix215) SharePoint read as the person: signed in once in a window of the app (single sign-on: it often closes by
+        // itself), the session's cookies used for the site's lists, list IDs, columns and pictures.
+        pp.SharePointSignIn = site => app.Dispatcher.InvokeAsync(() => SignInToSharePoint(site, win)).Task.Unwrap();
         win.Loaded += async (_, _) =>
         {
             try
@@ -3427,6 +3460,47 @@ static class WindowHost
             }
             catch { }
         }
+    }
+
+    /// <summary>A window on the SharePoint site: when it shows the site (signed in), its cookies are taken and it closes.</summary>
+    static Task<System.Net.CookieContainer?> SignInToSharePoint(Uri site, System.Windows.Window owner)
+    {
+        var done = new TaskCompletionSource<System.Net.CookieContainer?>();
+        var web = new WebView2();
+        var w = new System.Windows.Window
+        {
+            Title = $"Sign in to SharePoint ({site.Host}) for {Brand.Name}", Width = 520, Height = 680, Content = web,
+            Owner = owner.IsLoaded ? owner : null, WindowStartupLocation = owner.IsLoaded ? System.Windows.WindowStartupLocation.CenterOwner : System.Windows.WindowStartupLocation.CenterScreen,
+        };
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
+        timer.Tick += (_, _) => { timer.Stop(); if (done.TrySetResult(null)) w.Close(); };
+        w.Closed += (_, _) => { timer.Stop(); done.TrySetResult(null); };
+        w.Loaded += async (_, _) =>
+        {
+            try
+            {
+                var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Store.Folder, "WebView2"));
+                await web.EnsureCoreWebView2Async(env);
+                var core = web.CoreWebView2;
+                core.Settings.AreDevToolsEnabled = false;
+                core.NewWindowRequested += (_, e) => { e.Handled = true; };
+                core.NavigationCompleted += async (_, _) =>
+                {
+                    if (done.Task.IsCompleted || !Uri.TryCreate(core.Source, UriKind.Absolute, out var at) || !at.Host.Equals(site.Host, StringComparison.OrdinalIgnoreCase)
+                        || at.AbsolutePath.Contains("/_forms/", StringComparison.OrdinalIgnoreCase) || at.AbsolutePath.Contains("/_layouts/15/Authenticate", StringComparison.OrdinalIgnoreCase)) return;
+                    var cookies = await core.CookieManager.GetCookiesAsync(site.GetLeftPart(UriPartial.Authority) + "/");
+                    if (!cookies.Any(c => c.Name is "FedAuth" or "rtFa" or "SPOIDCRL")) return;
+                    var jar = new System.Net.CookieContainer();
+                    foreach (var c in cookies) try { jar.Add(c.ToSystemNetCookie()); } catch { }
+                    if (done.TrySetResult(jar)) w.Close();
+                };
+                core.Navigate(site.AbsoluteUri);
+            }
+            catch (Exception) { if (done.TrySetResult(null)) w.Close(); }
+        };
+        timer.Start();
+        w.Show();
+        return done.Task;
     }
 
     static void OpenOutside(string uri)
@@ -38817,6 +38891,16 @@ public static class NacFormReader
                         else if ((lk.Contains("align") || lk.Contains("position") || lk.Contains("justify")) && sv.ToLowerInvariant() is var al && (al.Contains("left") || al.Contains("center") || al.Contains("centre") || al.Contains("right") || al is "start" or "end" or "middle"))
                             ctl.ImageAlign = al.Contains("right") || al == "end" ? "right" : al.Contains("left") || al == "start" ? "left" : "center";
                     }
+                    // (fix215) A width with no unit is Nintex's share of the cell (its responsive image's "100": the whole width; the
+                    // PSS form's pictures came out 100 pixels wide), unless a unit setting says pixels; above 100 it can only be pixels.
+                    if (ctl.ImageWidth is { } bare && !bare.EndsWith('%') && int.TryParse(bare, out var bw) && bw <= 100)
+                    {
+                        var unit = Flat(p).Where(x => { var uk = x.Key.ToLowerInvariant(); return uk.Contains("unit") || uk.Contains("sizetype") || uk.Contains("widthtype"); })
+                            .Select(x => (Str(x.Value) ?? "").ToLowerInvariant()).FirstOrDefault(v => v.Length > 0);
+                        var px = unit is not null && (unit.Contains("px") || unit.Contains("pixel") || unit.Contains("fixed") || unit.Contains("absolute"));
+                        var rawWidth = Flat(p).Where(x => x.Key.ToLowerInvariant().EndsWith("width") && !x.Key.ToLowerInvariant().Contains("border")).Select(x => Str(x.Value) ?? "").FirstOrDefault() ?? "";
+                        if (!px && !rawWidth.Contains("px", StringComparison.OrdinalIgnoreCase)) ctl.ImageWidth = bw + "%";
+                    }
                     if ((Str(p["altText"]) ?? Str(p["alternativeText"]) ?? Str(p["alt"])) is { Length: > 0 } alt) ctl.Title = alt;
                     ctl.Column = null;
                     break;
@@ -44796,6 +44880,8 @@ public sealed partial class PowerAppsYaml
                 // As big as Nintex shows it: its width (pixels, or a share of the cell) and height, where Nintex puts it (left,
                 // centre, right); a picture with no size at most 80 high (fix182: a logo filled the form's width, 180 high).
                 var (iw, ihs, cardH) = ImageBox(c, "Parent.Width - 40", $"img_{inn}");
+                if (c.ImageHeight == 0 && c.ImageNaturalWidth == 0)
+                    Note(c, "Its own size couldn't be read from the picture (sign in to SharePoint: Connect › Load the site's lists, then convert again), so it's drawn 80 high: set its Height in Studio if it should be taller.");
                 var ix = (c.ImageWidth is null && c.ImageNaturalWidth == 0) || c.ImageAlign is null or "left" ? "20" : c.ImageAlign == "right" ? $"Parent.Width - 20 - Self.Width" : "(Parent.Width - Self.Width) / 2";
                 var iprops = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", cardH) };
                 if (And(outer, Visible(c)) is { } iv) iprops.Add(("Visible", iv));
