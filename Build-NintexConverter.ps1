@@ -1268,12 +1268,26 @@ public sealed class Converter
             catch (FormatException) { throw new BadRequest($"{f.FileName}: fileContent isn't base64."); }
             NxPackages.Add(inv, string.IsNullOrWhiteSpace(f.FileName) ? "export" : f.FileName, bytes);
         }
+        // (fix215) A list's form whose export names its list only by its ID (Nintex Forms for SharePoint, the responsive
+        // designer): the list's title read from the site, so it's converted as the list's form (a browse screen and an edit
+        // form bound to the list's columns), not as a start form bound to nothing.
+        // A list picked on Connect wins: a production form's list ID isn't on the development site it's pointed at (same title,
+        // another ID), so the ID is looked up only when no list is given.
+        if (FetchListTitle is { } title && target?.ListName is not { Length: > 0 })
+            foreach (var i in inv.Items.Where(i => i.Kind == NxKind.Form && string.IsNullOrEmpty(i.List) && !string.IsNullOrEmpty(i.ListId)).ToList())
+            {
+                var site = (i.SiteUrl is { Length: > 0 } su ? su : target?.SiteUrl ?? "").TrimEnd('/');
+                if (site.Length == 0) { if (target?.ListName is not { Length: > 0 }) inv.Notes.Add($"“{i.Name}” names its SharePoint list only by its ID ({i.ListId}), and no site is given to look it up: give the SharePoint site on Connect and pick its list, and read the files again. Until then it's converted as a start form, its fields bound to nothing."); continue; }
+                var (t, why) = title(site, i.ListId!);
+                if (t is { Length: > 0 }) { i.List = t; i.SiteUrl ??= site; }
+                else if (target?.ListName is not { Length: > 0 }) inv.Notes.Add($"“{i.Name}” names its SharePoint list only by its ID ({i.ListId}), and its title couldn't be read from {site} ({why}): pick the list on Connect (Destination › List) and read the files again. Until then it's converted as a start form, its fields bound to nothing.");
+            }
         // A SharePoint workflow or list form whose export doesn't name its list: the one the request gives. A form read as
         // Automation Cloud's (its JSON names no list) gets it too, unless it's a start form (it starts a workflow): a list's
         // form made in the new responsive designer was converted as a start form, bound to nothing, the list given ignored.
         if (target?.ListName is { Length: > 0 } list)
             foreach (var i in inv.Items.Where(i => string.IsNullOrEmpty(i.List)
-                         && (!i.Made.Contains("Automation Cloud", StringComparison.OrdinalIgnoreCase) || i.Kind == NxKind.Form && string.IsNullOrEmpty(i.Starts)))) i.List = list;
+                         && (!i.Made.Contains("Automation Cloud", StringComparison.OrdinalIgnoreCase) || i.Kind == NxKind.Form && (string.IsNullOrEmpty(i.Starts) || !string.IsNullOrEmpty(i.ListId))))) i.List = list;
         // Each list form's list: its columns read from SharePoint with the signed-in account when no columns file came with
         // the exports, so the form is bound to the list's real columns (fix182: items opened with "Could not find field").
         if (FetchColumns is { } fetch)
@@ -1297,6 +1311,13 @@ public sealed class Converter
         return inv;
     }
 
+    /// <summary>(fix215) Reads a picture's own size by its address (SharePoint with the signed-in account, else the web); set at start-up.</summary>
+    public static Func<string, (int W, int H)?>? FetchImageSize { get; set; }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int W, int H)?> ImageSizes = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>(fix215) Reads a list's title from SharePoint by its ID (site, list ID → the title, or why not); set at start-up.</summary>
+    public static Func<string, string, (string? Title, string? Why)>? FetchListTitle { get; set; }
+
     /// <summary>Reads a list's columns from SharePoint (site, list → the columns file's JSON, or why not); set at start-up (fix182).</summary>
     public static Func<string, string, (byte[]? Json, string? Why)>? FetchColumns { get; set; }
     static readonly Dictionary<string, (byte[]? Json, string? Why, DateTime At)> ColumnsCache = new(StringComparer.OrdinalIgnoreCase);
@@ -1312,6 +1333,8 @@ public sealed class Converter
         {
             DefaultSite = target?.SiteUrl?.TrimEnd('/'),
             SiteFor = url => map.TryGetValue(url.TrimEnd('/'), out var to) ? to.TrimEnd('/') : null,
+            // (fix215) A picture shown at its own size: that size read from the picture with the signed-in account.
+            ImageSize = url => FetchImageSize is { } fis ? ImageSizes.GetOrAdd(url, u => fis(u)) : null,
             ListFields = NxConverter.ListFieldsOf(inv),
             // A list's columns given with the exports (Export-ListColumns.ps1): its forms are bound to them (fix178). One file
             // given for one list counts for the form whatever the list's name.
@@ -1382,7 +1405,9 @@ public sealed class Converter
                 var r = new ItemResult
                 {
                     Key = item.Key, Name = app.Name, Kind = "nintex-form", Made = item.Made, Site = item.SiteUrl, List = item.List, Status = app.Status,
-                    Becomes = item.List is { Length: > 0 } l ? $"A canvas app over the SharePoint list '{l}'" : "A canvas app that starts its workflow's flow",
+                    Becomes = item.List is { Length: > 0 } l ? $"A canvas app over the SharePoint list '{l}'"
+                        : item.ListId is { Length: > 0 } ? "A start form, bound to nothing: its list is named only by ID (give the site on Connect and pick its list, then read the files again)"
+                        : "A canvas app that starts its workflow's flow",
                     Total = app.Controls, Converted = app.Converted, NotConverted = app.Controls - app.Converted,
                     Rules = app.Rules, RulesConverted = app.RulesConverted, RulesDisabled = app.RulesDisabled, RulesLeft = app.RulesLeft.ToList(),
                     DataSources = app.DataSources.ToList(), Notes = app.Notes.ToList(),
@@ -2380,6 +2405,110 @@ public sealed class PowerPlatform
     /// form whose column names or kinds differ from the list's opened its items with "Could not find field" and "JSON
     /// parsing error". Null with the reason when it can't be read.
     /// </summary>
+    /// <summary>(fix215) A picture's own size: its first bytes read (SharePoint with the signed-in account, other https addresses
+    /// as they are), at most 10 seconds; null when it can't be read.</summary>
+    public async Task<(int W, int H)?> ImageSize(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.Scheme != "https") return null;
+        using var req = new HttpRequestMessage(HttpMethod.Get, u);
+        req.Headers.Range = new RangeHeaderValue(0, 512 * 1024 - 1);
+        if (u.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var app = await App();
+                _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
+                if (_account is null) return null;
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await Token([u.GetLeftPart(UriPartial.Authority) + "/.default"]));
+            }
+            catch (Exception) { return null; }
+        }
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            if (!res.IsSuccessStatusCode) return null;
+            await using var st = await res.Content.ReadAsStreamAsync(cts.Token);
+            var buf = new byte[512 * 1024];
+            var n = 0;
+            while (n < buf.Length && await st.ReadAsync(buf.AsMemory(n), cts.Token) is var r and > 0) n += r;
+            return Toolkit.Core.Nintex.NxImageSize.Read(buf[..n]);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException) { return null; }
+    }
+
+    /// <summary>(fix215) A site's lists and libraries people use (not hidden, not the catalogs), by title, for Connect's list picker.</summary>
+    public async Task<(List<string>? Lists, string? Why)> Lists(string siteUrl)
+    {
+        if (!Uri.TryCreate(siteUrl.Trim().TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
+            && !site.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) && !site.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
+            return (null, "that isn't a SharePoint Online site address");
+        string token;
+        try
+        {
+            var app = await App();
+            _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
+            if (_account is null) return (null, "sign in at the top of the window first");
+            token = await Token([site.GetLeftPart(UriPartial.Authority) + "/.default"]);
+        }
+        catch (Exception e) { return (null, Friendly(e)); }
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists?$select=Title,Hidden,IsCatalog,BaseTemplate&$filter=Hidden eq false&$top=5000");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
+        try
+        {
+            using var res = await Http.SendAsync(req);
+            var text = await res.Content.ReadAsStringAsync();
+            if (!res.IsSuccessStatusCode)
+                return (null, res.StatusCode switch
+                {
+                    System.Net.HttpStatusCode.NotFound => "no site at that address",
+                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that site",
+                    _ => $"SharePoint answered {(int)res.StatusCode}",
+                });
+            var lists = (JsonNode.Parse(text)?["value"] as JsonArray ?? new())
+                .Where(x => x?["IsCatalog"]?.GetValue<bool>() != true && (int?)x?["BaseTemplate"] is not (109 or 115 or 116 or 119 or 121 or 122 or 123 or 124 or 130 or 851 or 10099))
+                .Select(x => (string?)x?["Title"]).Where(t => t is { Length: > 0 }).Select(t => t!).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
+            return (lists, null);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
+    }
+
+    /// <summary>(fix215) A list's title by its ID, read from SharePoint with the signed-in account.</summary>
+    public async Task<(string? Title, string? Why)> ListTitle(string siteUrl, string listId)
+    {
+        if (!Guid.TryParse(listId.Trim('{', '}'), out var id)) return (null, "the list ID isn't a GUID");
+        if (!Uri.TryCreate(siteUrl.TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
+            && !site.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) && !site.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
+            return (null, "the site isn't a SharePoint Online address");
+        string token;
+        try
+        {
+            var app = await App();
+            _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
+            if (_account is null) return (null, "sign in at the top of the window first");
+            token = await Token([site.GetLeftPart(UriPartial.Authority) + "/.default"]);
+        }
+        catch (Exception e) { return (null, Friendly(e)); }
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists(guid'{id}')?$select=Title");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
+        try
+        {
+            using var res = await Http.SendAsync(req);
+            var text = await res.Content.ReadAsStringAsync();
+            if (!res.IsSuccessStatusCode)
+                return (null, res.StatusCode switch
+                {
+                    System.Net.HttpStatusCode.NotFound => $"no list with that ID on {site.AbsoluteUri} (is it the right site?)",
+                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that site (or the sign-in app may not read SharePoint in your organization)",
+                    _ => $"SharePoint answered {(int)res.StatusCode}",
+                });
+            return ((string?)JsonNode.Parse(text)?["Title"] is { Length: > 0 } t ? t : null, "SharePoint gave no title");
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
+    }
+
     public async Task<(byte[]? Json, string? Why)> ListColumns(string siteUrl, string list)
     {
         if (!Uri.TryCreate(siteUrl.TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
@@ -2511,6 +2640,8 @@ public static class Program
         var pp = app.Services.GetRequiredService<PowerPlatform>();
         // A list form's columns read from SharePoint with the signed-in account (fix182).
         Converter.FetchColumns = (site, list) => pp.ListColumns(site, list).GetAwaiter().GetResult();
+        Converter.FetchListTitle = (site, id) => pp.ListTitle(site, id).GetAwaiter().GetResult();
+        Converter.FetchImageSize = url => pp.ImageSize(url).GetAwaiter().GetResult();
 
 #if WINDOWS
         if (!browser)
@@ -2710,6 +2841,7 @@ public static class Program
         app.MapPost("/api/pp/signout", async (PowerPlatform pp) => await RunAsync(async () => { await pp.SignOut(); return Results.Json(await pp.Status()); }));
         app.MapGet("/api/pp/environments", async (PowerPlatform pp) => await RunAsync(async () => Results.Json(await pp.Environments())));
         app.MapPut("/api/pp/environment", async (EnvironmentInfo e, PowerPlatform pp) => await RunAsync(async () => { pp.Choose(e); return Results.Json(await pp.Status()); }));
+        app.MapGet("/api/sp/lists", async (string site, PowerPlatform pp) => await RunAsync(async () => { var (l, why) = await pp.Lists(site); return Results.Json(new { lists = l ?? new List<string>(), why }); }));
         app.MapGet("/api/pp/solutions", async (PowerPlatform pp) => await RunAsync(async () => Results.Json(await pp.Solutions())));
         app.MapPost("/api/pp/import", async (ImportStart v, PowerPlatform pp, Store s) => await RunAsync(async () =>
         {
@@ -4945,7 +5077,8 @@ function pConnect(m) {
     <label class="f">SharePoint site</label><input type="text" id="siteUrl" placeholder="https://yourtenant.sharepoint.com/sites/YourSite" value="${esc(S.siteUrl)}">
     <p class="small muted" style="margin:4px 0 14px">Paste the site's address from the browser (up to the site name). Leave blank to keep the addresses in the exports.</p>
     <div class="grid">
-      <div><label class="f">List (only if an export doesn't name one)</label><input type="text" id="listName" placeholder="For example: Leave requests" value="${esc(S.listName)}"></div>
+      <div><label class="f">List <span class="muted small">(for forms whose export names no list or only its ID)</span></label><input type="text" id="listName" list="listOpts" autocomplete="off" placeholder="Give the site, then pick its list" value="${esc(S.listName)}"><datalist id="listOpts">${(S.siteLists || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
+        <div class="small muted" id="listsMsg" style="margin-top:4px">${esc(S.listsMsg || "")} <a class="lnk" id="loadLists">Load the site's lists</a></div></div>
       <div><label class="f">Flows after import</label><select id="flowsOn"><option value="false">Off until tested (recommended)</option><option value="true">Turned on</option></select></div>
     </div>
   </div>
@@ -4963,6 +5096,23 @@ function pConnect(m) {
   $("folderIn").onchange = (e) => addFiles([...e.target.files]);
   const keep = () => { S.siteUrl = $("siteUrl").value; S.listName = $("listName").value; S.flowsOn = $("flowsOn").value === "true"; };
   ["siteUrl", "listName", "flowsOn"].forEach(id => $(id).addEventListener("change", keep));
+  // (fix215) The destination site's lists to pick from: a production form's list ID isn't on the development site.
+  const loadLists = async () => {
+    keep();
+    const site = S.siteUrl.trim();
+    if (!site) { S.siteLists = []; S.listsMsg = "Give the site first."; $("listsMsg").firstChild.textContent = S.listsMsg + " "; return; }
+    $("listsMsg").firstChild.textContent = "Reading the site's lists… ";
+    try {
+      const r = await api("GET", "/api/sp/lists?site=" + encodeURIComponent(site));
+      S.siteLists = r.lists || [];
+      S.listsMsg = r.why ? "Couldn't read the lists: " + r.why + "." : S.siteLists.length + " lists on the site: click the box to pick one.";
+    } catch (e) { S.siteLists = []; S.listsMsg = "Couldn't read the lists: " + (e.message || e) + "."; }
+    $("listOpts").innerHTML = S.siteLists.map(l => `<option value="${esc(l)}">`).join("");
+    $("listsMsg").firstChild.textContent = S.listsMsg + " ";
+  };
+  $("loadLists").onclick = loadLists;
+  $("siteUrl").addEventListener("change", () => { S.siteLists = []; loadLists(); });
+  if (S.siteUrl.trim() && !S.siteLists) loadLists();
   wirePub(S.settings, "c", async () => {
     S.settings = await api("PUT", "/api/settings", S.settings);
     // A conversion already under way takes the new choice too (unless it goes into an existing solution, which has its own).
@@ -5496,7 +5646,7 @@ const ACT = {
     const r = await api("POST", "/api/save-text", { folder: S.out.folder, name: "test-results.md", content: md });
     const d = document.createElement("div"); d.className = "msg ok"; d.textContent = "Saved: " + r.path; $("main").prepend(d); window.scrollTo(0, 0);
   },
-  newRun: () => { Object.assign(S, { siteUrl: "", listName: "", include: "all", flowsOn: false, ip: null, histSel: null, sols: null, files: [], analysis: null, cards: null, pick: new Set(), pre: null, compare: null, out: null, tests: {}, imp: null, solution: null, signoff: { owner: "", comment: "", checks: [], accepted: {} } }); go("connect"); },
+  newRun: () => { Object.assign(S, { siteUrl: "", listName: "", siteLists: null, listsMsg: "", include: "all", flowsOn: false, ip: null, histSel: null, sols: null, files: [], analysis: null, cards: null, pick: new Set(), pre: null, compare: null, out: null, tests: {}, imp: null, solution: null, signoff: { owner: "", comment: "", checks: [], accepted: {} } }); go("connect"); },
 };
 
 // ---------------------------------------------------------------- settings
@@ -37532,6 +37682,8 @@ public sealed class NxConvertOptions
     public string? DefaultSite { get; set; }
     /// <summary>A list's title by its site and ID (GUID): for a form whose export names its list only by ID; null: not known.</summary>
     public Func<string, string, string?> ListTitle { get; set; } = (_, _) => null;
+    /// <summary>(fix215) A picture's own size by its address (fetched with the signed-in account); null = not known.</summary>
+    public Func<string, (int W, int H)?> ImageSize { get; set; } = _ => null;
     /// <summary>A list's ID (its GUID) by its site and title, as SharePoint has it; null: not known (the app names the list by its title).</summary>
     public Func<string, string, string?> ListId { get; set; } = (_, _) => null;
     /// <summary>The apps' SharePoint data sources bound to the solution's environment variables (the site's and each list's), as in a solution.</summary>
@@ -37718,6 +37870,15 @@ public static class NxConverter
             && (form.SiteUrl is { } su0 ? o.SiteFor(su0) ?? su0 : o.DefaultSite) is { Length: > 0 } st && o.ListTitle(st, lid) is { Length: > 0 } lt)
             form.List = lt;
         if (form.List is not null && o?.ListColumns(form.List) is { Count: > 0 } real) NxListColumns.Bind(form, real);
+        // (fix215) Pictures shown at their own size: that size read from the picture (a data: address here, else fetched).
+        foreach (var pic in form.Controls().Where(x => x.Kind == NxControlKind.Image && x.ImageUrl is { Length: > 0 } && (x.ImageWidth is null || x.ImageHeight == 0)))
+        {
+            var url = pic.ImageUrl!;
+            if (url.StartsWith('/') && form.SiteUrl is { Length: > 0 } su1 && Uri.TryCreate(su1, UriKind.Absolute, out var sus)) url = sus.GetLeftPart(UriPartial.Authority) + url;
+            (int W, int H)? size = null;
+            try { size = NxImageSize.FromDataUrl(url) ?? o?.ImageSize(url); } catch (Exception) { }
+            if (size is { } sz) { pic.ImageNaturalWidth = sz.W; pic.ImageNaturalHeight = sz.H; }
+        }
         // The list named here (the conversion's target list): its "name its list" note no longer applies (fix176).
         if (form.List is not null) form.Notes.RemoveAll(n => n.StartsWith("Its controls are bound to SharePoint columns", StringComparison.Ordinal));
         if (form.List is null && form.ListId is { } lid2 && !form.Notes.Any(n => n.Contains(lid2, StringComparison.OrdinalIgnoreCase)))
@@ -41041,6 +41202,9 @@ public sealed class NxItem
     public NxSource Source { get; set; }
     public string? SiteUrl { get; set; }
     public string? List { get; set; }
+    /// <summary>(fix215) A list's form whose export names its list only by its ID (Nintex Forms for SharePoint): the ID, so
+    /// the list's title can be read from the site before converting (it became a start form, bound to nothing).</summary>
+    public string? ListId { get; set; }
     /// <summary>The list as it was read, once List has been changed (the site map's old → new).</summary>
     public string? OriginalList { get; set; }
     /// <summary>The site as it was read ("" when the export named none), once SiteUrl has been changed by hand: the site map
@@ -41258,6 +41422,9 @@ public sealed class NxControl
     public int ImageHeight { get; set; }
     /// <summary>A picture's width as Nintex sizes it: pixels, or a share of its cell ("50%"); null = as wide as it is (fix182).</summary>
     public string? ImageWidth { get; set; }
+    /// <summary>(fix215) The picture's own size in pixels (read from the picture), for one Nintex shows at its own size.</summary>
+    public int ImageNaturalWidth { get; set; }
+    public int ImageNaturalHeight { get; set; }
     /// <summary>Where Nintex puts a picture in its cell: left, center or right (fix182).</summary>
     public string? ImageAlign { get; set; }
     /// <summary>The box's grey text before anything is typed or chosen ("Please select"), as Nintex shows it (fix182).</summary>
@@ -41762,7 +41929,7 @@ public static class NxPackages
         inv.Add(new NxItem
         {
             Key = (source == NxSource.Package ? "pkg:" : "nacform:") + from, Kind = NxKind.Form, Name = form.Name, Made = form.Made, Source = source, From = from,
-            List = form.List, SiteUrl = form.SiteUrl, Size = form.Controls().Count(), Starts = starts ?? form.Workflow, NintexId = Str(o["id"]), Problem = form.NotReadable,
+            List = form.List, ListId = form.List is null ? form.ListId : null, SiteUrl = form.SiteUrl, Size = form.Controls().Count(), Starts = starts ?? form.Workflow, NintexId = Str(o["id"]), Problem = form.NotReadable,
         }, o.ToJsonString(NxJson.Write));
     }
 
@@ -44621,16 +44788,15 @@ public sealed partial class PowerAppsYaml
                 var inn = names[c];
                 // As big as Nintex shows it: its width (pixels, or a share of the cell) and height, where Nintex puts it (left,
                 // centre, right); a picture with no size at most 80 high (fix182: a logo filled the form's width, 180 high).
-                var h = c.ImageHeight > 0 ? Math.Min(c.ImageHeight, 600) : 80;
-                var iw = c.ImageWidth is { } wv ? wv.EndsWith('%') ? $"(Parent.Width - 40) * {wv.TrimEnd('%')} / 100" : $"Min({wv}, Parent.Width - 40)" : "Parent.Width - 40";
-                var ix = c.ImageWidth is null || c.ImageAlign is null or "left" ? "20" : c.ImageAlign == "right" ? $"Parent.Width - 20 - Self.Width" : "(Parent.Width - Self.Width) / 2";
-                var iprops = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", (h + 12).ToString(CultureInfo.InvariantCulture)) };
+                var (iw, ihs, cardH) = ImageBox(c, "Parent.Width - 40", $"img_{inn}");
+                var ix = (c.ImageWidth is null && c.ImageNaturalWidth == 0) || c.ImageAlign is null or "left" ? "20" : c.ImageAlign == "right" ? $"Parent.Width - 20 - Self.Width" : "(Parent.Width - Self.Width) / 2";
+                var iprops = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", cardH) };
                 if (And(outer, Visible(c)) is { } iv) iprops.Add(("Visible", iv));
                 var url = img.StartsWith('/') && form.SiteUrl is { Length: > 0 } su ? new Uri(su).GetLeftPart(UriPartial.Authority) + img : img;
                 yield return new Y($"dc_{inn}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: iprops, Children: new()
                 {
                     new Y($"img_{inn}", "Image", Props: new() { ("Image", Str(url)), ("ImagePosition", "ImagePosition.Fit"), ("AccessibleLabel", Str(c.Title)), ("X", ix), ("Y", "6"), ("Width", iw),
-                        ("Height", h.ToString(CultureInfo.InvariantCulture)) }),
+                        ("Height", ihs) }),
                 });
                 yield break;
             }
@@ -44869,6 +45035,9 @@ public sealed partial class PowerAppsYaml
             if (at >= 0) input.Props[at] = ("Y", "10");
             kids.First(k => k.Name == $"key_{n}").Props.Add(("Visible", "false"));
         }
+        // (fix215) Nintex's people picker shows a people icon at its right, not a drop-down's chevron: the chevron hidden (its
+        // place kept, so a click there still opens the list) and the icon drawn over it, a click on it putting the cursor in the box.
+        if (c?.Kind == NxControlKind.Person && input.Control == ComboBox) PeopleIcon(kids, n, input);
         // Nintex's help text under the control (italic, grey) and its tooltip as the (i) beside the title (fix173).
         if (c?.Help is { Length: > 0 } help)
             kids.Add(new Y($"help_{n}", Label, Props: new() { ("Text", Str(NacFormReader.Plain(help))), ("X", "30"), ("Y", errorY.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"),
@@ -44889,6 +45058,21 @@ public sealed partial class PowerAppsYaml
                 ("Color", "RGBA(50, 50, 50, 1)") }));
         }
         return kids;
+    }
+
+    /// <summary>(fix215) A people picker's people icon in place of its chevron (Nintex's look).</summary>
+    static void PeopleIcon(List<Y> kids, string n, Y input)
+    {
+        void Set(string k, string v) { var i = input.Props.FindIndex(p => p.Item1 == k); if (i >= 0) input.Props[i] = (k, v); else input.Props.Add((k, v)); }
+        foreach (var k in new[] { "ChevronBackground", "ChevronHoverBackground", "ChevronDisabledBackground" }) Set(k, "Self.Fill");
+        foreach (var k in new[] { "ChevronFill", "ChevronHoverFill", "ChevronDisabledFill" }) Set(k, "RGBA(0, 0, 0, 0)");
+        var name = input.Name;
+        kids.Add(new Y($"ppl_{n}", Icon, Props: new()
+        {
+            ("Icon", "Icon.People"), ("X", $"{name}.X + {name}.Width - 34"), ("Y", $"{name}.Y + ({name}.Height - 22) / 2"), ("Width", "22"), ("Height", "22"),
+            ("Color", "RGBA(96, 94, 92, 1)"), ("Visible", $"{name}.Visible"), ("Tooltip", "\"Find people\""), ("AccessibleLabel", "\"Find people\""),
+            ("OnSelect", $"SetFocus({name})"), ("DisplayMode", $"If({name}.DisplayMode = DisplayMode.Edit, DisplayMode.Edit, DisplayMode.Disabled)"),
+        }));
     }
 
     List<Y> CardKids4(string n, Y input, int errorY) => new()
@@ -46279,6 +46463,20 @@ public sealed partial class PowerAppsYaml
                 if (Visible(c) is { } bv) bp.Add(("Visible", bv));
                 return new Y($"btn_{n}", Button, Props: bp) { Height = 40 };
             }
+            case NxControlKind.Image when c.ImageUrl is { } simg:
+            {
+                // (fix215) A start form's picture too, not its name ("Image 2"): as big as Nintex shows it, in the row's flow.
+                var room = Math.Max(60, 1300 * Math.Clamp(c.Span, 1, 12) / 12 - 40);
+                var (nw, nh) = (c.ImageNaturalWidth, c.ImageNaturalHeight);
+                var w = c.ImageWidth is { } wv ? (wv.EndsWith('%') && int.TryParse(wv.TrimEnd('%'), out var pc) ? room * pc / 100 : int.TryParse(wv, out var px) ? Math.Min(px, room) : room)
+                    : nw > 0 && nh > 0 && c.ImageHeight > 0 ? Math.Min(room, c.ImageHeight * nw / nh) : nw > 0 ? Math.Min(nw, room) : room;
+                var h = c.ImageHeight > 0 ? Math.Min(c.ImageHeight, 2000) : nw > 0 && nh > 0 ? Math.Max(1, w * nh / nw) : 80;
+                var surl = simg.StartsWith('/') && form.SiteUrl is { Length: > 0 } ssu ? new Uri(ssu).GetLeftPart(UriPartial.Authority) + simg : simg;
+                var props = new List<(string, string)> { ("Image", Str(surl)), ("ImagePosition", "ImagePosition.Fit"), ("AccessibleLabel", Str(c.Title)), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", h.ToString(CultureInfo.InvariantCulture)),
+                    ("LayoutMaxWidth", w.ToString(CultureInfo.InvariantCulture)) };
+                if (Visible(c) is { } v) props.Add(("Visible", v));
+                return new Y($"img_{n}", "Image", Props: props) { Height = h };
+            }
             case NxControlKind.Label:
             case NxControlKind.Image:
             {
@@ -46956,6 +47154,18 @@ public sealed partial class PowerAppsYaml
         if (input.Control is ComboBox or DropDown or DatePicker or Radio or TextInput or Toggle or CheckBox)
             Set(input, "FocusedBorderThickness", input.Control is TextInput or ComboBox or DropDown or DatePicker ? "1" : "0");
         if (input.Control is ComboBox or DropDown or DatePicker) Set(input, "FocusedBorderColor", "Self.BorderColor");
+        // (fix215) Every drop-down's arrow and every date's calendar button in the form's theme colour, white on it: the date
+        // buttons had the theme (purple) and the drop-downs Power Apps' own blue, side by side on one form.
+        if (input.Control is ComboBox or DropDown)
+        {
+            foreach (var k in new[] { "ChevronBackground", "ChevronHoverBackground" }) if (Get(input, k) is null) Set(input, k, TitleFill);
+            foreach (var k in new[] { "ChevronFill", "ChevronHoverFill" }) if (Get(input, k) is null) Set(input, k, "RGBA(255, 255, 255, 1)");
+        }
+        if (input.Control == DatePicker)
+        {
+            if (Get(input, "IconBackground") is null) Set(input, "IconBackground", TitleFill);
+            if (Get(input, "IconFill") is null) Set(input, "IconFill", "RGBA(255, 255, 255, 1)");
+        }
         if (list && c.Kind == NxControlKind.MultiLine && input.Control == TextInput && c.ColumnType is null && c.Column is not null && Get(input, "Default") is { } d)
             Set(input, "Default", $"If(StartsWith(Trim({d}), \"<\"), PlainText({d}), {d})");   // (no With: inside it Parent.Default wasn't recognized, fix183)
     }
@@ -46973,6 +47183,27 @@ public sealed partial class PowerAppsYaml
                 y.Props[i] = ("HtmlText", $"\"<div style=\"\"overflow:hidden;max-height:\" & Text(Max(10, Self.Height - 12)) & \"px\"\">\" & {y.Props[i].Item2} & \"</div>\"");
         }
         foreach (var k in y.Children ?? new()) NoScroll(k);
+    }
+
+    /// <summary>
+    /// A picture's width, height and its card's height (fix182, fix215): its width as Nintex sets it (pixels, a share of the cell)
+    /// or, shown at its own size, as wide as the picture is; its height as set or from the picture's shape at the width it gets
+    /// (a banner across the form stays a banner: it came out 80 high, a thumbnail). Neither size known: at most 80 high (a logo).
+    /// </summary>
+    static (string Width, string Height, string CardHeight) ImageBox(NxControl c, string room, string self)
+    {
+        var (nw, nh) = (c.ImageNaturalWidth, c.ImageNaturalHeight);
+        var known = nw > 0 && nh > 0;
+        string width = c.ImageWidth is { } wv ? wv.EndsWith('%') ? $"({room}) * {wv.TrimEnd('%')} / 100" : $"Min({wv}, {room})"
+            : known && c.ImageHeight > 0 ? $"Min({Math.Max(1, c.ImageHeight * nw / nh)}, {room})"
+            : known ? $"Min({nw}, {room})" : room;
+        if (c.ImageHeight > 0)
+        {
+            var h = Math.Min(c.ImageHeight, 2000);
+            return (width, h.ToString(CultureInfo.InvariantCulture), (h + 12).ToString(CultureInfo.InvariantCulture));
+        }
+        if (known) return (width, $"Self.Width * {nh} / {nw}", $"{self}.Height + 12");
+        return (width, "80", "92");
     }
 
     /// <summary>
@@ -47032,9 +47263,10 @@ public sealed partial class PowerAppsYaml
         });
         var chev = new Y($"dropchev_{n}", Icon, Props: new()
         {
-            ("Icon", $"If({open}, Icon.ChevronUp, Icon.ChevronDown)"), ("OnSelect", toggle), ("X", $"Parent.Width - 30 - 34"), ("Y", (y0 + (bh - 20) / 2).ToString(CultureInfo.InvariantCulture)),
-            ("Width", "24"), ("Height", "20"), ("Color", "RGBA(50, 50, 50, 1)"), ("DisplayMode", "Parent.DisplayMode"),
-        });
+            ("Icon", $"If({open}, Icon.ChevronUp, Icon.ChevronDown)"), ("OnSelect", toggle), ("X", $"Parent.Width - 30 - 33"), ("Y", (y0 + 1).ToString(CultureInfo.InvariantCulture)),
+            ("Width", "32"), ("Height", (bh - 2).ToString(CultureInfo.InvariantCulture)), ("PaddingLeft", "7"), ("PaddingRight", "7"), ("PaddingTop", ((bh - 2 - 18) / 2).ToString(CultureInfo.InvariantCulture)), ("PaddingBottom", ((bh - 2 - 18) / 2).ToString(CultureInfo.InvariantCulture)),
+            ("Color", "RGBA(255, 255, 255, 1)"), ("Fill", TitleFill), ("DisplayMode", "Parent.DisplayMode"),
+        });   // (fix215: white on the theme colour, as the other drop-downs' arrows and the dates' buttons)
         var at = card.Children.IndexOf(input);
         card.Children.Insert(at, chev);
         card.Children.Insert(at, head);
@@ -48467,8 +48699,8 @@ public static class PowerAppsYamlCheck
         ["Classic/CheckBox"] = (new string[0], new[] { "Text", "Default", "OnCheck", "OnUncheck", "OnSelect", "Reset", "CheckboxSize" }),
         ["Classic/Toggle"] = (new string[0], new[] { "Default", "OnChange", "OnCheck", "OnUncheck", "OnSelect", "Reset", "TrueText", "FalseText", "ShowLabel" }),
         ["Classic/RichTextEditor"] = (new string[0], new[] { "Default", "OnChange", "Reset" }),
-        ["Classic/ComboBox"] = (new string[0], new[] { "ChevronDisabledBackground", "ChevronDisabledFill", "ChevronBackground", "ChevronFill", "Items", "DefaultSelectedItems", "DisplayFields", "SearchFields", "SelectMultiple", "IsSearchable", "OnChange", "OnSelect", "Reset", "InputTextPlaceholder" }),
-        ["Classic/DropDown"] = (new string[0], new[] { "ChevronDisabledBackground", "ChevronDisabledFill", "ChevronBackground", "ChevronFill", "Items", "Default", "AllowEmptySelection", "OnChange", "OnSelect", "Reset" }),
+        ["Classic/ComboBox"] = (new string[0], new[] { "ChevronDisabledBackground", "ChevronDisabledFill", "ChevronBackground", "ChevronFill", "ChevronHoverBackground", "ChevronHoverFill", "Items", "DefaultSelectedItems", "DisplayFields", "SearchFields", "SelectMultiple", "IsSearchable", "OnChange", "OnSelect", "Reset", "InputTextPlaceholder" }),
+        ["Classic/DropDown"] = (new string[0], new[] { "ChevronDisabledBackground", "ChevronDisabledFill", "ChevronBackground", "ChevronFill", "ChevronHoverBackground", "ChevronHoverFill", "Items", "Default", "AllowEmptySelection", "OnChange", "OnSelect", "Reset" }),
         ["Classic/Icon"] = (new string[0], new[] { "Icon", "OnSelect", "Rotation" }),
         ["Image"] = (new string[0], new[] { "Image", "ImagePosition", "OnSelect", "ImageRotation", "Transparency" }),
         ["Classic/PenInput"] = (new string[0], new[] { "Mode", "OnSelect", "ShowControls", "Reset" }),
@@ -48960,6 +49192,72 @@ public static class SpdWorkflowReader
         }
         return new WfUnknownCond($"SharePoint 2013 condition {(text.Length > 120 ? text[..120] + "…" : text)}");
     }
+}
+'@
+Put 'engine/src/Toolkit.Core/Nintex/NxImageSize.cs' 'lf,nl' @'
+namespace Toolkit.Core.Nintex;
+
+/// <summary>
+/// (fix215) A picture's own size in pixels, read from its first bytes (PNG, GIF, JPEG, BMP, WebP), so a converted form shows it
+/// as Nintex does: as wide as it is (at most its cell), as tall as its shape makes it. Nintex's responsive forms keep no size for
+/// a picture shown at its own size, and the app drew it at most 80 high (a full-width banner came out a thumbnail).
+/// </summary>
+public static class NxImageSize
+{
+    public static (int W, int H)? Read(byte[] b)
+    {
+        try
+        {
+            if (b.Length >= 24 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G')
+                return Ok(Be32(b, 16), Be32(b, 20));
+            if (b.Length >= 10 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F')
+                return Ok(b[6] | b[7] << 8, b[8] | b[9] << 8);
+            if (b.Length >= 26 && b[0] == 'B' && b[1] == 'M')
+                return Ok(BitConverter.ToInt32(b, 18), Math.Abs(BitConverter.ToInt32(b, 22)));
+            if (b.Length >= 30 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P')
+            {
+                var kind = System.Text.Encoding.ASCII.GetString(b, 12, 4);
+                if (kind == "VP8X") return Ok(1 + (b[24] | b[25] << 8 | b[26] << 16), 1 + (b[27] | b[28] << 8 | b[29] << 16));
+                if (kind == "VP8L") { var v = BitConverter.ToUInt32(b, 21); return Ok((int)(v & 0x3FFF) + 1, (int)((v >> 14) & 0x3FFF) + 1); }
+                if (kind == "VP8 ") return Ok((b[26] | b[27] << 8) & 0x3FFF, (b[28] | b[29] << 8) & 0x3FFF);
+            }
+            if (b.Length >= 4 && b[0] == 0xFF && b[1] == 0xD8)
+            {
+                var i = 2;
+                while (i + 9 < b.Length)
+                {
+                    if (b[i] != 0xFF) { i++; continue; }
+                    var m = b[i + 1];
+                    if (m is 0xD8 or 0x01 || m is >= 0xD0 and <= 0xD7) { i += 2; continue; }
+                    var len = b[i + 2] << 8 | b[i + 3];
+                    if (m is >= 0xC0 and <= 0xCF && m is not (0xC4 or 0xC8 or 0xCC)) return Ok(b[i + 7] << 8 | b[i + 8], b[i + 5] << 8 | b[i + 6]);
+                    i += 2 + len;
+                }
+            }
+        }
+        catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException) { }
+        return null;
+    }
+
+    /// <summary>A data: address's picture's size (no fetch needed).</summary>
+    public static (int W, int H)? FromDataUrl(string url)
+    {
+        if (!url.StartsWith("data:image", StringComparison.OrdinalIgnoreCase)) return null;
+        var comma = url.IndexOf(',');
+        if (comma < 0 || !url[..comma].Contains(";base64", StringComparison.OrdinalIgnoreCase)) return null;
+        try
+        {
+            // Enough of the start for any header (JPEG's frame can come after a large EXIF block: up to 256 KB read).
+            var part = url[(comma + 1)..];
+            if (part.Length > 350_000) part = part[..350_000];
+            part = part[..(part.Length / 4 * 4)];
+            return Read(Convert.FromBase64String(part));
+        }
+        catch (FormatException) { return null; }
+    }
+
+    static int Be32(byte[] b, int i) => b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3];
+    static (int, int)? Ok(int w, int h) => w is > 0 and < 30000 && h is > 0 and < 30000 ? (w, h) : null;
 }
 '@
 Put 'engine/src/Toolkit.Core/Toolkit.Core.csproj' 'lf,nl' @'
