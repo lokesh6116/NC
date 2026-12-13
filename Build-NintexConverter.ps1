@@ -41,6 +41,13 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     exit 1
 }
 $ErrorActionPreference = 'Stop'
+# Runs a program whose messages on the error stream are only information (Windows PowerShell 5.1 turns them into a
+# stopping NativeCommandError while errors stop the script, e.g. "dotnet nuget list source" on some PCs): its exit code
+# still says whether it worked.
+function Native([scriptblock]$Run) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & $Run } finally { $ErrorActionPreference = $old }
+}
 $Folder = [System.IO.Path]::GetFullPath($Folder)
 $script:count = 0
 
@@ -122,11 +129,11 @@ function Invoke-Prechecks {
     $dn = Get-Command dotnet -ErrorAction SilentlyContinue
     if (-not $dn) { Note FAIL '.NET SDK' 'dotnet not found. Install: winget install --id Microsoft.DotNet.SDK.10 -e' }
     else {
-        $sdks = @(& dotnet --list-sdks 2>$null) | ForEach-Object { ($_ -split ' ')[0] }
+        $sdks = @(Native { & dotnet --list-sdks 2>$null }) | ForEach-Object { ($_ -split ' ')[0] }
         $ten = @($sdks | Where-Object { $_ -like '10.*' })
         if ($ten.Count -gt 0) { Note PASS '.NET SDK' ("10: " + ($ten -join ', ') + $(if ($ten -contains '10.0.404') { '' } else { ' (the single .exe build needs 10.0.404 exactly; the .NET version needs any 10.x)' })) }
         else { Note FAIL '.NET SDK' ("No .NET 10 SDK (found: " + $(if ($sdks) { $sdks -join ', ' } else { 'none' }) + "). Install: winget install --id Microsoft.DotNet.SDK.10 -e") }
-        $rts = @(& dotnet --list-runtimes 2>$null)
+        $rts = @(Native { & dotnet --list-runtimes 2>$null })
         $desk = @($rts | Where-Object { $_ -like 'Microsoft.WindowsDesktop.App 10.*' }).Count -gt 0
         $asp = @($rts | Where-Object { $_ -like 'Microsoft.AspNetCore.App 10.*' }).Count -gt 0
         if ($desk -and $asp) { Note PASS '.NET runtimes (to run the app)' 'Desktop Runtime 10 and ASP.NET Core Runtime 10' }
@@ -139,9 +146,9 @@ function Invoke-Prechecks {
     $git = Get-Command git -ErrorAction SilentlyContinue
     if (-not $git) { Note FAIL 'Git' 'git not found. Install Git for Windows: winget install --id Git.Git -e' }
     else {
-        Note PASS 'Git' ((& git --version 2>$null) -join ' ')
-        $backend = (& git config --get http.sslBackend 2>$null) -join ''
-        $gproxy = (& git config --get http.proxy 2>$null) -join ''
+        Note PASS 'Git' ((Native { & git --version 2>$null }) -join ' ')
+        $backend = (Native { & git config --get http.sslBackend 2>$null }) -join ''
+        $gproxy = (Native { & git config --get http.proxy 2>$null }) -join ''
         if ($onWindows) { Note INFO 'Git TLS and proxy' ("certificates: " + $(if ($backend) { $backend } else { 'default' }) + ", proxy: " + $(if ($gproxy) { $gproxy } elseif ($env:HTTPS_PROXY) { "HTTPS_PROXY=$env:HTTPS_PROXY" } else { 'none set' })) }
     }
     if ($onWindows) {
@@ -180,7 +187,7 @@ function Invoke-Prechecks {
     # The internet: what the build downloads (each address tested the way the build uses it)
     if ($git) {
         foreach ($repo in 'microsoft/PowerApps-Tooling', 'aaubry/YamlDotNet', 'JamesNK/Newtonsoft.Json') {
-            $out = & git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 ls-remote "https://github.com/$repo.git" HEAD 2>&1
+            $out = Native { & git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 ls-remote "https://github.com/$repo.git" HEAD 2>&1 }
             if ($LASTEXITCODE -eq 0) { Note PASS "GitHub: $repo" 'Reachable with git' }
             else {
                 $msg = ($out | Out-String).Trim(); $hint = ''
@@ -192,7 +199,7 @@ function Invoke-Prechecks {
     }
     if ($dn) {
         # The PC's own package settings are ignored by the build (it brings its own NuGet.Config); shown for reference.
-        $srcs = @(& dotnet nuget list source 2>$null | Where-Object { $_ -match '^\s+\d+\.\s' -or $_ -match '^\s+https?://' } | ForEach-Object { $_.Trim() })
+        $srcs = @(Native { & dotnet nuget list source 2>$null } | Where-Object { $_ -match '^\s+\d+\.\s' -or $_ -match '^\s+https?://' } | ForEach-Object { $_.Trim() })
         Note INFO 'PC package sources (not used)' $(if ($srcs) { $srcs -join ' ' } else { 'none set' })
     }
     if ($NuGetSource) {
@@ -49792,7 +49799,7 @@ function Run([string]$Exe, [string[]]$ArgList) {
 }
 # A build: its output is shown only when there's something to read (a warning or an error); all of it if it fails.
 function Build([string[]]$ArgList) {
-    $out = @(& dotnet @ArgList 2>&1 | ForEach-Object { "$_" })
+    $out = @(Native { & dotnet @ArgList 2>&1 } | ForEach-Object { "$_" })
     if ($LASTEXITCODE -ne 0) { $out | ForEach-Object { Write-Host $_ }; throw "dotnet $($ArgList[0]) failed (exit code $LASTEXITCODE)." }
     $out | Where-Object { $_ -match ': (warning|error) [A-Z]+\d+' } | Select-Object -Unique | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
 }
@@ -49804,7 +49811,7 @@ if ($NuGetSource) {
     Write-Host "Packages come from $NuGetSource"
 }
 function Restore([string]$Project, [string[]]$Extra) {
-    $out = & dotnet @(@('restore', $Project, '-v', 'q', '-nologo') + $Extra) 2>&1
+    $out = Native { & dotnet @(@('restore', $Project, '-v', 'q', '-nologo') + $Extra) 2>&1 } | ForEach-Object { "$_" }
     $out | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) {
         $text = ($out | Out-String)
@@ -49841,11 +49848,11 @@ try {
     Step "Stage 3 of 4: verify"
     $bad = 0
     foreach ($r in $script:Repos) {
-        $head = (& git -C (Join-Path $src $r[0]) rev-parse HEAD 2>$null) -join ''
+        $head = (Native { & git -C (Join-Path $src $r[0]) rev-parse HEAD 2>$null }) -join ''
         if ($head -eq $r[2]) { Write-Host ("PASS  github.com/{0,-30} at {1}" -f $r[1], $r[2].Substring(0, 12)) -ForegroundColor Green }
         else { Write-Host ("FAIL  github.com/{0,-30} expected {1}, have {2}" -f $r[1], $r[2].Substring(0, 12), $head) -ForegroundColor Red; $bad++ }
     }
-    $nugetRoot = ((& dotnet nuget locals global-packages --list 2>$null) -join '') -replace '^\s*global-packages:\s*', ''
+    $nugetRoot = ((Native { & dotnet nuget locals global-packages --list 2>$null }) -join '') -replace '^\s*global-packages:\s*', ''
     if (-not $nugetRoot) { $nugetRoot = Join-Path $HOME '.nuget/packages' }
     foreach ($p in $script:Packages) {
         $id, $ver = $p -split '/'
