@@ -2142,7 +2142,8 @@ public sealed class PowerPlatform
                 }
                 catch (Exception e) when (SharePointSignIn is not null && e is not OperationCanceledException) { }
             }
-            if (SharePointSignIn is null || !interactive) return (null, "sign in to SharePoint first (Load the site's lists on Connect)");
+            if (SharePointSignIn is null) return (null, "the Power Platform sign-in can't read SharePoint here, and SharePoint can be signed in to only in the app's own window (start it with Start Nintex Converter.cmd, not in a browser)");
+            if (!interactive) return (null, "sign in to SharePoint first (Connect › Sign in to SharePoint)");
             await _spSignIn.WaitAsync();
             try
             {
@@ -2159,6 +2160,22 @@ public sealed class PowerPlatform
             return r2 is null ? (null, "your account can't read that site (signed in to SharePoint, and it still refused)") : (r2, null);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
+    }
+
+    /// <summary>(fix215) Signs in to SharePoint now (Connect's "Sign in to SharePoint"), the window always shown: null when signed in.</summary>
+    public async Task<string?> SignInToSharePoint(string siteUrl)
+    {
+        if (SiteOf(siteUrl, out var site) is { } bad) return bad;
+        if (SharePointSignIn is null) return "SharePoint can be signed in to only in the app's own window: start it with Start Nintex Converter.cmd, not in a browser";
+        await _spSignIn.WaitAsync();
+        try
+        {
+            var jar = await SharePointSignIn(site);
+            if (jar is null) return "the SharePoint sign-in was closed before it finished";
+            _spCookies[Tenant(site.Host)] = jar;
+            return null;
+        }
+        finally { _spSignIn.Release(); }
     }
 
     static string Tenant(string host) => System.Text.RegularExpressions.Regex.Replace(host.ToLowerInvariant(), @"-(my|admin)\.sharepoint", ".sharepoint");
@@ -2772,7 +2789,7 @@ public static class Program
         app.MapGet("/{name}", (string name) => Page(name));
 
         // ------------------------------------------------------------------ settings and rules (saved on this PC)
-        app.MapGet("/api/info", (Store s) => Results.Json(new { name = Brand.Name, version = Version, settings = s.Settings, defaults = Converter.Defaults() }));
+        app.MapGet("/api/info", (Store s) => Results.Json(new { name = Brand.Name, version = Version, build = BuildTag, window = WindowOpen, settings = s.Settings, defaults = Converter.Defaults() }));
         app.MapPut("/api/settings", (Settings v, Store s) =>
         {
             var cur = s.Settings;
@@ -2878,6 +2895,7 @@ public static class Program
         app.MapPost("/api/pp/signout", async (PowerPlatform pp) => await RunAsync(async () => { await pp.SignOut(); return Results.Json(await pp.Status()); }));
         app.MapGet("/api/pp/environments", async (PowerPlatform pp) => await RunAsync(async () => Results.Json(await pp.Environments())));
         app.MapPut("/api/pp/environment", async (EnvironmentInfo e, PowerPlatform pp) => await RunAsync(async () => { pp.Choose(e); return Results.Json(await pp.Status()); }));
+        app.MapPost("/api/sp/signin", async (SiteBody b, PowerPlatform pp) => await RunAsync(async () => { var why = await pp.SignInToSharePoint(b.Site ?? ""); return Results.Json(new { ok = why is null, why }); }));
         app.MapGet("/api/sp/lists", async (string site, PowerPlatform pp) => await RunAsync(async () => { var (l, why) = await pp.Lists(site); return Results.Json(new { lists = l ?? new List<string>(), why }); }));
         app.MapGet("/api/pp/solutions", async (PowerPlatform pp) => await RunAsync(async () => Results.Json(await pp.Solutions())));
         app.MapPost("/api/pp/import", async (ImportStart v, PowerPlatform pp, Store s) => await RunAsync(async () =>
@@ -2938,6 +2956,10 @@ public static class Program
         return t.Length == 0 ? "item" : t.Length > 120 ? t[..120] : t;
     }
 
+    /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
+    public const string BuildTag = "fix215c";
+    /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
+    public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
         ?? typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "";
 
@@ -2982,6 +3004,7 @@ public static class Program
 public sealed record SaveText(string Folder, string Name, string Content);
 public sealed record OpenFolder(string? Path);
 public sealed record OpenUrl(string Url);
+public sealed record SiteBody(string? Site);
 public sealed record ImportStart(string Folder, string File, bool FlowsOn, Dictionary<string, string>? EnvVars = null, Dictionary<string, string>? Connections = null, List<string>? SkipEnvVars = null, Dictionary<string, EnvVarMap>? EnvMap = null);
 public sealed record Imported(string Folder, string Environment, string? Url, string? Link);
 
@@ -3264,6 +3287,7 @@ static class WindowHost
 
         // (fix215) SharePoint read as the person: signed in once in a window of the app (single sign-on: it often closes by
         // itself), the session's cookies used for the site's lists, list IDs, columns and pictures.
+        Program.WindowOpen = true;
         pp.SharePointSignIn = site => app.Dispatcher.InvokeAsync(() => SignInToSharePoint(site, win)).Task.Unwrap();
         win.Loaded += async (_, _) =>
         {
@@ -4883,6 +4907,13 @@ dialog .in{padding:20px 22px}
 dialog::backdrop{background:rgba(20,24,35,.35)}
 a.lnk{color:var(--accent);cursor:pointer;text-decoration:none}a.lnk:hover{text-decoration:underline}
 .indent{display:inline-block}
+.ovl{position:fixed;inset:0;background:rgba(0,0,0,.38);z-index:60;overflow:auto;padding:32px 16px}
+.ovl>.ovin{max-width:1000px;margin:0 auto;position:relative}
+.ovl>.ovin>.card{box-shadow:0 10px 40px rgba(0,0,0,.25)}
+.ovx{position:absolute;right:14px;top:12px;z-index:2;border:0;background:transparent;font-size:20px;cursor:pointer;color:var(--muted,#666)}
+.pager{display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:10px}
+.pager select{width:auto}
+.pubsum{display:flex;align-items:center;gap:10px;margin-top:14px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r)}
 </style>
 </head>
 <body>
@@ -5085,6 +5116,8 @@ function pHome(m) {
   const val = { made: r => r.made || "", solution: r => (r.displayName || r.uniqueName || r.name || "").toLowerCase(), forms: r => r.forms ?? -1, workflows: r => r.workflows ?? -1, imported: r => (lastImp(r)?.environment || "").toLowerCase() };
   const rowsOf = !h ? [] : h.filter(r => F === "all" || (F === "forms" && r.forms > 0) || (F === "workflows" && r.workflows > 0) || (F === "imported" && (r.imports || []).length))
     .sort((a, b) => { const x = val[SO.k](a), y = val[SO.k](b); return (x < y ? -1 : x > y ? 1 : 0) * SO.d; });
+  const size = S.hSize || 25, pages = Math.max(1, Math.ceil(rowsOf.length / size)), page = Math.min(S.hPage || 1, pages), from = (page - 1) * size;
+  const pageRows = rowsOf.slice(from, from + size);
   const kpi = (k, label, n) => `<a class="card kpi${F === k ? " on" : ""}" data-act="hFilter" data-k="${k}" style="margin:0" title="${k === "all" ? "Show all" : "Show only these"}"><div class="muted small">${label}</div><div style="font-size:24px;font-weight:600">${n}</div></a>`;
   const th = (k, label, extra = "") => `<th ${extra}><a class="sorth" data-act="hSort" data-k="${k}">${label}${SO.k === k ? (SO.d > 0 ? " ▲" : " ▼") : ""}</a></th>`;
   m.innerHTML = `
@@ -5096,13 +5129,18 @@ function pHome(m) {
     ${kpi("all", "Conversions", tot.runs)}${kpi("forms", "Forms converted", tot.forms)}${kpi("workflows", "Workflows converted", tot.flows)}${kpi("imported", "Imported", tot.imp)}</div>
   ${F !== "all" ? `<p class="small muted" style="margin:-6px 0 10px">Showing ${rowsOf.length} conversion(s) with ${F === "forms" ? "forms" : F === "workflows" ? "workflows" : "an import"} · <a class="lnk" data-act="hFilter" data-k="all">show all</a></p>` : ""}
   <div class="card">${h.length ? `<table><thead><tr>${th("made", "Made")}${th("solution", "Solution")}${th("forms", "Forms")}${th("workflows", "Workflows")}${th("imported", "Imported to")}<th style="width:230px"></th></tr></thead><tbody>
-    ${rowsOf.map(r => `<tr${sel === r ? ' style="background:var(--accent-bg)"' : ""}><td class="small">${esc(when(r.made))}</td>
+    ${pageRows.map(r => `<tr${sel === r ? ' style="background:var(--accent-bg)"' : ""}><td class="small">${esc(when(r.made))}</td>
       <td><a class="lnk" style="font-weight:600" data-act="openRun" data-folder="${esc(r.folder)}">${esc(r.displayName || r.uniqueName || r.name)}</a><div class="small muted">${esc(r.solutionFile || "no solution file")}${r.names?.length ? " · " + esc(r.names.slice(0, 3).join(", ")) + (r.names.length > 3 ? "…" : "") : ""}</div></td>
       <td>${r.forms ?? "–"}</td><td>${r.workflows ?? "–"}</td><td class="small">${imported(r)}</td>
       <td style="text-align:right;white-space:nowrap">${lastImp(r)?.link ? `<button data-act="openUrl" data-url="${esc(lastImp(r).link)}" title="Open the solution in Power Apps (${esc(lastImp(r).environment)})">Open ↗</button>` : `<button data-act="openRun" data-folder="${esc(r.folder)}" title="What was converted, the steps and the files">Details</button>`}${r.solutionFile ? ` <button ${sel === r ? 'class="pr"' : ""} data-act="histImport" data-folder="${esc(r.folder)}">Import</button>` : ""}</td></tr>`).join("")}
-    </tbody></table>` : `<p class="muted" style="margin:0">No conversions yet. Start one with <b>New conversion</b>.</p>`}</div>
-  ${sel ? importCard({ folder: sel.folder, file: sel.solutionFile, flowsOn: !!sel.flowsOn, title: sel.displayName || sel.uniqueName || sel.name }) : ""}`}`;
+    </tbody></table>
+    <div class="pager"><span class="small muted">Show</span><select id="hSize">${[10, 25, 50, 100].map(n => `<option ${n === size ? "selected" : ""}>${n}</option>`).join("")}</select><span class="small muted">per page</span>
+      <span class="small muted" style="margin-left:12px">${rowsOf.length ? `${from + 1}–${Math.min(from + size, rowsOf.length)} of ${rowsOf.length}` : "0 of 0"}</span>
+      <button data-act="hPage" data-d="-1" ${page <= 1 ? "disabled" : ""}>‹ Previous</button><button data-act="hPage" data-d="1" ${page >= pages ? "disabled" : ""}>Next ›</button></div>` : `<p class="muted" style="margin:0">No conversions yet. Start one with <b>New conversion</b>.</p>`}</div>
+  ${sel ? `<div class="ovl" id="impOvl"><div class="ovin"><button class="ovx" data-act="impClose" title="Close">✕</button>${importCard({ folder: sel.folder, file: sel.solutionFile, flowsOn: !!sel.flowsOn, title: sel.displayName || sel.uniqueName || sel.name })}</div></div>` : ""}`}`;
   wireImport();
+  if ($("hSize")) $("hSize").onchange = () => { S.hSize = Number($("hSize").value); S.hPage = 1; render(); };
+  if ($("impOvl")) $("impOvl").onclick = (e) => { if (e.target.id === "impOvl") { S.histSel = null; S.imp = null; render(); } };
 }
 
 // ---------------------------------------------------------------- one saved conversion
@@ -5159,7 +5197,7 @@ function pConnect(m) {
     <p class="small muted" style="margin:4px 0 14px">Paste the site's address from the browser (up to the site name). Leave blank to keep the addresses in the exports.</p>
     <div class="grid">
       <div><label class="f">List <span class="muted small">(for forms whose export names no list or only its ID)</span></label><input type="text" id="listName" list="listOpts" autocomplete="off" placeholder="Give the site, then pick its list" value="${esc(S.listName)}"><datalist id="listOpts">${(S.siteLists || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
-        <div class="small muted" id="listsMsg" style="margin-top:4px">${esc(S.listsMsg || "")} <a class="lnk" id="loadLists">Load the site's lists</a></div></div>
+        <div class="small muted" id="listsMsg" style="margin-top:4px">${esc(S.listsMsg || "")} <a class="lnk" id="loadLists">Load the site's lists</a> · <a class="lnk" id="spSignIn" title="Opens SharePoint in a window of the app: sign in there once, and the site's lists, columns and pictures are read as you">Sign in to SharePoint</a></div></div>
       <div><label class="f">Flows after import</label><select id="flowsOn"><option value="false">Off until tested (recommended)</option><option value="true">Turned on</option></select></div>
     </div>
   </div>
@@ -5192,6 +5230,16 @@ function pConnect(m) {
     $("listsMsg").firstChild.textContent = S.listsMsg + " ";
   };
   $("loadLists").onclick = loadLists;
+  $("spSignIn").onclick = async () => {
+    keep();
+    if (!S.siteUrl.trim()) { $("listsMsg").firstChild.textContent = "Give the site first. "; return; }
+    $("listsMsg").firstChild.textContent = "Sign in to SharePoint in the window that opened… ";
+    try {
+      const r = await api("POST", "/api/sp/signin", { site: S.siteUrl.trim() });
+      if (!r.ok) { S.listsMsg = "Couldn't sign in to SharePoint: " + r.why + "."; $("listsMsg").firstChild.textContent = S.listsMsg + " "; return; }
+    } catch (e) { S.listsMsg = "Couldn't sign in to SharePoint: " + (e.message || e) + "."; $("listsMsg").firstChild.textContent = S.listsMsg + " "; return; }
+    loadLists();
+  };
   $("siteUrl").addEventListener("change", () => { S.siteLists = []; loadLists(); });
   if (S.siteUrl.trim() && !S.siteLists) loadLists();
   wirePub(S.settings, "c", async () => {
@@ -5392,7 +5440,8 @@ function pPackage(m) {
       ? (S.sols ? `<div style="margin-top:14px"><label class="f">Solution in ${esc(S.pp.environment.name)}</label><select id="solSel"><option value="">Choose a solution…</option>${S.sols.solutions.map(x => `<option value="${esc(x.uniqueName)}" ${x.uniqueName === so.uniqueName ? "selected" : ""}>${esc(x.displayName)} (${esc(x.uniqueName)}) · ${esc(x.version)} · ${esc(x.publisher)}</option>`).join("")}</select></div>`
         : `<p style="margin-top:14px"><a class="lnk" data-act="loadSols">Load the solutions in ${esc(S.pp.environment.name)}</a></p>`)
       : `<p class="small muted" style="margin-top:14px">Sign in and choose an environment at the top to pick the solution from a list.</p>`) : ""}
-    ${so.mode !== "existing" ? pubBlock(so, "k") : `<dl class="facts" style="margin-top:14px"><dt>Publisher</dt><dd>${so.publisher ? `${esc(so.publisher)}${so.publisherUniqueName ? ` (${esc(so.publisherUniqueName)})` : ""} · prefix ${esc(so.prefix)}` : "the chosen solution's"}</dd></dl>`}
+    ${so.mode !== "existing" ? (so.publisherUniqueName && !S.pubOpen ? `<div class="pubsum"><span class="small muted">Publisher</span><b>${esc(so.publisher || so.publisherUniqueName)}</b><span class="small muted">${esc(so.publisherUniqueName)} · prefix ${esc(so.prefix)} · from Connect</span><span class="sp" style="flex:1"></span><a class="lnk" data-act="pubOpen">Change</a></div>`
+      : pubBlock(so, "k") + (so.publisherUniqueName ? `<p class="small" style="margin:6px 0 0"><a class="lnk" data-act="pubOpen">Hide the publisher</a></p>` : "")) : `<dl class="facts" style="margin-top:14px"><dt>Publisher</dt><dd>${so.publisher ? `${esc(so.publisher)}${so.publisherUniqueName ? ` (${esc(so.publisherUniqueName)})` : ""} · prefix ${esc(so.prefix)}` : "the chosen solution's"}</dd></dl>`}
     <div class="grid" style="margin-top:14px">
       <div><label class="f">Solution unique name ${so.mode === "existing" ? "(its exact name)" : ""}</label><input type="text" id="uniq" placeholder="CapitalProjects" value="${esc(so.uniqueName)}"></div>
       <div><label class="f">Display name</label><input type="text" id="disp" placeholder="Capital projects" value="${esc(so.displayName)}"></div>
@@ -5402,7 +5451,23 @@ function pPackage(m) {
     <label class="chk"><input type="checkbox" id="called" ${so.bringCalledWorkflows ? "checked" : ""}><span>Add the workflows the chosen ones run</span></label>
     <dl class="facts" style="margin-top:10px"><dt>Import as</dt><dd>Unmanaged into Dev (export managed for Test and Production)</dd><dt>Flows after import</dt><dd>${S.flowsOn ? "Turned on" : "Off until tested"} (set on Connect)</dd><dt>Saved to</dt><dd>${esc(S.settings.outputFolder)}</dd></dl>
   </div>
+  <div class="card"><h3 style="margin-top:0">App colour</h3>
+    <p class="small muted" style="margin-top:0">The converted apps' colour: the title bar, buttons, page steps, drop-down arrows, date buttons, ticks and toggles. The form's own colour is used unless you choose one.</p>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <label class="chk" style="margin:0"><input type="radio" name="thm" id="thmForm" ${S.rules?.controlChoices?.ThemeColor ? "" : "checked"}><span>The form's own colour</span></label>
+      <label class="chk" style="margin:0"><input type="radio" name="thm" id="thmMine" ${S.rules?.controlChoices?.ThemeColor ? "checked" : ""}><span>This colour</span></label>
+      <input type="color" id="thmColor" value="${esc(S.rules?.controlChoices?.ThemeColor || "#742774")}" style="width:56px;height:34px;padding:2px">
+      ${["#742774", "#0F6CBD", "#107C41", "#C50F1F", "#CA5010", "#323130"].map(c => `<a class="thsw" data-act="thmPick" data-c="${c}" title="${c}" style="display:inline-block;width:24px;height:24px;border-radius:4px;background:${c};cursor:pointer;border:2px solid ${(S.rules?.controlChoices?.ThemeColor || "").toLowerCase() === c.toLowerCase() ? "#000" : "transparent"}"></a>`).join("")}
+    </div>
+    <div style="margin-top:12px;display:flex;align-items:center;gap:10px"><span class="small muted">Preview</span>
+      <span style="display:inline-block;padding:6px 14px;border-radius:2px;color:#fff;background:${esc(S.rules?.controlChoices?.ThemeColor || "#742774")}">Submit</span>
+      <span style="display:inline-flex;border:1px solid #605e5c"><span style="padding:5px 40px 5px 8px" class="small muted">Choose</span><span style="width:32px;background:${esc(S.rules?.controlChoices?.ThemeColor || "#742774")};color:#fff;text-align:center">⌄</span></span></div>
+  </div>
   <div class="bar"><button data-go="compare">Back</button><span class="sp"></span><button class="pr" data-act="build">Approve and build package</button></div>`;
+  const thm = async (c) => { S.rules = { ...S.rules, controlChoices: { ...S.rules.controlChoices, ThemeColor: c } }; try { S.rules = await api("PUT", "/api/rules", S.rules) || S.rules; } catch { } render(); };
+  $("thmForm").onchange = () => thm("");
+  $("thmMine").onchange = () => thm($("thmColor").value);
+  $("thmColor").onchange = () => thm($("thmColor").value);
   m.querySelectorAll("[data-gap]").forEach(el => el.onchange = () => sg.accepted[el.dataset.gap] = el.checked);
   m.querySelectorAll("[data-check]").forEach(el => el.onchange = () => { sg.checks = sg.checks.filter(c => c !== el.dataset.check); if (el.checked) sg.checks.push(el.dataset.check); });
   const keep = () => { sg.owner = $("owner").value; sg.comment = $("comment").value; Object.assign(so, { uniqueName: $("uniq").value.trim(), displayName: $("disp").value.trim(), version: $("ver").value.trim(), sharedConnectionReferences: $("share").checked, bringCalledWorkflows: $("called").checked }); };
@@ -5629,7 +5694,11 @@ const ACT = {
     };
     setTimeout(tick, 3000);
   },
-  hFilter: (a) => { S.hFilter = a.dataset.k; render(); },
+  hFilter: (a) => { S.hFilter = a.dataset.k; S.hPage = 1; render(); },
+  hPage: (a) => { S.hPage = Math.max(1, (S.hPage || 1) + Number(a.dataset.d)); render(); },
+  pubOpen: () => { S.pubOpen = !S.pubOpen; render(); },
+  thmPick: async (a) => { S.rules = { ...S.rules, controlChoices: { ...S.rules.controlChoices, ThemeColor: a.dataset.c } }; try { S.rules = await api("PUT", "/api/rules", S.rules) || S.rules; } catch { } render(); },
+  impClose: () => { S.histSel = null; S.imp = null; render(); },
   hSort: (a) => { const k = a.dataset.k, cur = S.hSort || { k: "made", d: -1 }; S.hSort = { k, d: cur.k === k ? -cur.d : (k === "made" ? -1 : 1) }; render(); },
   openRun: async (a) => {
     const run = (S.hist || []).find(x => x.folder === a.dataset.folder); if (!run) return;
@@ -5650,7 +5719,7 @@ const ACT = {
   },
   importAgain: () => { S.imp = null; render(); },
   evAll: (a) => { readImportForm(); if (S.ip) for (const e of S.ip.envVars) S.ip.mode[e.schema] = a.dataset.v; render(); },
-  histImport: (a) => { S.histSel = a.dataset.folder; S.imp = null; render(); setTimeout(() => $("impCard")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); },
+  histImport: (a) => { S.histSel = a.dataset.folder; S.imp = null; render(); },
   loadConns: async () => {
     readImportForm();
     const P = S.ip; if (!P) return;
@@ -5730,6 +5799,8 @@ const ACT = {
   newRun: () => { Object.assign(S, { siteUrl: "", listName: "", siteLists: null, listsMsg: "", include: "all", flowsOn: false, ip: null, histSel: null, sols: null, files: [], analysis: null, cards: null, pick: new Set(), pre: null, compare: null, out: null, tests: {}, imp: null, solution: null, signoff: { owner: "", comment: "", checks: [], accepted: {} } }); go("connect"); },
 };
 
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.histSel && S.page === "home" && !$("dlg").open) { S.histSel = null; S.imp = null; render(); } });
+
 // ---------------------------------------------------------------- settings
 $("btnSettings").onclick = () => {
   const s = S.settings;
@@ -5738,6 +5809,7 @@ $("btnSettings").onclick = () => {
     <h3 style="margin:16px 0 0">Default publisher</h3>
     ${pubBlock(s, "s")}
     <div class="grid" style="margin-top:12px"><div><label class="f">Tenant (optional)</label><input type="text" id="sTen" placeholder="Blank = any work account" value="${esc(s.tenant === "organizations" ? "" : s.tenant)}"></div></div>
+    <p class="small muted" style="margin:14px 0 0">Version ${esc(S.info?.version || "")} · build ${esc(S.info?.build || "?")}${S.info && !S.info.window ? " · running in a browser (SharePoint sign-in needs the app's window)" : ""}</p>
     <div class="bar"><button id="sQuit" title="Stops the app (use it when the pages are open in a browser)">Quit Nintex Converter</button><span class="sp"></span><button id="sCancel">Cancel</button><button class="pr" id="sSave">Save</button></div>`;
   $("dlg").showModal();
   // The picker in the dialog: a pick refills its boxes in place (the dialog isn't drawn again by render()).
@@ -38936,10 +39008,26 @@ public static class NacFormReader
                         else if ((lk.EndsWith("defaultstate") || lk.EndsWith("initialstate")) && Str(v) is { } st)
                             collapsed ??= st.Contains("collaps", StringComparison.OrdinalIgnoreCase);
                     }
+                    // (fix215) Its box: Nintex's "show border" off (or "hide border", border style none) draws none.
+                    bool? border = null;
+                    foreach (var (k, v) in Flat(p))
+                    {
+                        var lk = k.ToLowerInvariant();
+                        if (lk.Contains("rows") || !lk.Contains("border") && !lk.Contains("outline")) continue;
+                        if (lk.Contains("color") || lk.Contains("colour") || lk.Contains("width") || lk.Contains("radius") || lk.Contains("thick") || lk.Contains("size")) continue;
+                        var sv = (Str(v) ?? "").Trim().ToLowerInvariant();
+                        if (lk.Contains("hide") || lk.Contains("borderless") || lk.Contains("noborder")) { if (sv is "true" or "yes" or "1") border ??= false; }
+                        else if (lk.Contains("style") || lk.Contains("type")) { if (sv is "none" or "hidden" or "no border") border ??= false; else if (sv.Length > 0) border ??= true; }
+                        else if (sv is "true" or "yes" or "1") border ??= true;
+                        else if (sv is "false" or "no" or "0") border ??= false;
+                    }
+                    ctl.NoBorder = border == false;
                     ctl.Collapsible = collapsible == true;
                     ctl.Collapsed = collapsible == true && (collapsed ?? true);   // (Nintex's "Collapsed by default" is Yes unless changed)
                     Seen(form, "groups", p);
                     foreach (var r in Arr(p["rows"]).OfType<JsonObject>()) { var inner = Row(r, form, byId); if (inner.Count > 0) ctl.Rows.Add(inner); }
+                    // An untitled group of text and pictures only, its border not turned on: Nintex's introduction, no box round it.
+                    if (border is null && ctl.NoHeader && ctl.Rows.SelectMany(x => x).ToList() is { Count: > 0 } kids && kids.All(x => x.Kind is NxControlKind.Label or NxControlKind.Image)) ctl.NoBorder = true;
                     ctl.Column = null;
                     break;
                 }
@@ -41540,6 +41628,9 @@ public sealed class NxControl
     public string? Tip { get; set; }
     /// <summary>A group: its header bar shown (an untitled group is only a box), collapsible with its chevron, and collapsed when the form opens (fix173).</summary>
     public bool NoHeader { get; set; }
+    /// <summary>(fix215) A group Nintex draws without its box: its border turned off, or an untitled group of text and pictures
+    /// only (Settlement Authority's introduction came out in a box Nintex doesn't show).</summary>
+    public bool NoBorder { get; set; }
     /// <summary>A group's header as Nintex has it when it's more than a title (a bold first line and a sentence under it):
     /// shown as HTML, not run together on one line (fix191).</summary>
     public string? TitleHtml { get; set; }
@@ -44092,6 +44183,11 @@ public sealed partial class PowerAppsYaml
         // Colours chosen in the conversion rules come before the export's (fix175).
         if (NacFormReader.Color(Pick("ThemeColor", "")) is { } themeColor) form.ThemePrimary = themeColor;
         if (NacFormReader.Color(Pick("HeaderColor", "")) is { } headerColor) form.ThemeHeader = headerColor;
+        // (fix215) SharePoint reads at most twelve person, lookup and managed-metadata columns in one request: say so when the
+        // form has more (the browse screen reads only its own columns; the form reads the item's).
+        if (form.List is not null && form.Dataverse is null
+            && form.Controls().Where(c => c.Column is not null && (c.Kind is NxControlKind.Person or NxControlKind.Lookup || c.Terms)).Select(c => c.Column!).Distinct(StringComparer.OrdinalIgnoreCase).Count() is var lk and > 10)
+            output.Notes.Add($"The form has {lk} person, lookup and managed-metadata columns: SharePoint reads at most 12 of them in one request (Created By and Modified By count too). The list screen reads only the columns it shows, so it opens; if opening an item says \"the number of lookup columns it contains exceeds the lookup column threshold\", put some of those fields in a second form over the same item (or show them as text columns).");
         // The steps across the top of a form of several pages keep their own names (StepBar).
         for (var k = 1; k <= form.Pages.Count; k++) { taken.Add($"step{k}"); taken.Add($"stepNo{k}"); taken.Add($"stepTitle{k}"); }
         foreach (var c in form.Controls()) names[c] = Unique(c);
@@ -44671,7 +44767,13 @@ public sealed partial class PowerAppsYaml
         // A link naming an item (?ID=5) opens on the form through App.StartScreen (LinkStart): Studio refuses Navigate in a
         // screen's OnVisible ("Navigate cannot be used here", fix172). FormScreen reads the ID itself when it opens.
         // (Newest first, so the newest come within the app's row limit: fix194.)
-        return (items, $"ClearCollect(colBrowse, Sort({DataSource}, ID, SortOrder.Descending))");
+        // (fix215) Only the columns the list shows, its title and ID: the whole item read every column, and a list of more than
+        // twelve person, lookup and managed-metadata columns was refused (Settlement Authority Request: "the number of lookup
+        // columns it contains exceeds the lookup column threshold"). ShowColumns is asked of SharePoint ($select).
+        var read = form.Dataverse is null
+            ? $"ShowColumns(Sort({DataSource}, ID, SortOrder.Descending), {string.Join(", ", new[] { "ID", "Title" }.Concat(browseFields).Distinct(StringComparer.OrdinalIgnoreCase))})"
+            : $"Sort({DataSource}, ID, SortOrder.Descending)";
+        return (items, $"ClearCollect(colBrowse, {read})");
     }
 
     /// <summary>The list's items in the order picked by a column's title (newest first until one is), fix192.</summary>
@@ -44687,8 +44789,10 @@ public sealed partial class PowerAppsYaml
     /// The browse screen's columns: the form's first five fields kept in the list's columns that show as one short value
     /// (text, number, choice, person, lookup, date, yes/no), each as text ("—" when empty); the first text one is searched.
     /// </summary>
+    readonly List<string> browseFields = new();
     List<(string Title, string Value, string? Search, string? Sort)> BrowseColumns()
     {
+        browseFields.Clear();
         var list = new List<(string, string, string?, string?)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var c in form.Controls())
@@ -44723,6 +44827,7 @@ public sealed partial class PowerAppsYaml
                 NxControlKind.Lookup => $"{q}.Value",
                 _ => q,
             };
+            browseFields.Add(q);
             list.Add((c.Title.Length > 0 ? c.Title : col, v, search, sort));
         }
         return list;
@@ -44793,7 +44898,7 @@ public sealed partial class PowerAppsYaml
                 var inner = And(And(outer, Visible(c)), open);
                 // Nintex's box of fields beside another (quantities beside their checkbox): one bordered card, its fields one under
                 // another inside it, as Nintex shows it (separate cards flowed into the form's two columns, fix174).
-                if (c.NoHeader && BoxRows(c) is { } boxRows)
+                if (c.NoHeader && !c.NoBorder && BoxRows(c) is { } boxRows)
                 {
                     yield return BoxCard(c, outer, boxRows);
                     yield break;
@@ -44802,7 +44907,7 @@ public sealed partial class PowerAppsYaml
                 // of its cards and one under them (PlaceCards draws the sides once rows are known); a group without a title a
                 // line over them too. Nested groups inside, a little in.
                 // (fix204: boxes drawn for the first four levels; deeper groups are bars inside the fourth's box.)
-                var bordered = SectionBorders && groupDepth <= 4;
+                var bordered = SectionBorders && groupDepth <= 4 && !c.NoBorder;
                 var depth = groupDepth;
                 var members = bordered ? new List<string>() : null;
                 if (bordered) borderGroups.Add((gn, depth, members!));
@@ -45938,6 +46043,9 @@ public sealed partial class PowerAppsYaml
             ("Items", "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"\"{i:00}\"")) + "]"),
             ("Default", $"If(IsBlank({d}), \"00\", Text({part}({d}), \"00\"))"), ("X", x), ("Y", y0), ("Width", w.ToString(CultureInfo.InvariantCulture)), ("Height", h),
             ("DisplayMode", "Parent.DisplayMode"), ("Size", Compact ? NxFont : "13"),
+            // (fix215) The same look as the date beside them: its border, the theme colour's arrow (they kept Power Apps' blue).
+            ("BorderColor", Get(input, "BorderColor") ?? "RGBA(96, 94, 92, 1)"), ("BorderThickness", Get(input, "BorderThickness") ?? "1"),
+            ("ChevronBackground", TitleFill), ("ChevronHoverBackground", TitleFill), ("ChevronFill", "RGBA(255, 255, 255, 1)"), ("ChevronHoverFill", "RGBA(255, 255, 255, 1)"),
         });
         card.Children.Add(Drop($"hr_{n}", 24, "Hour", $"Parent.Width - 30 - {2 * w + 8}"));
         card.Children.Add(Drop($"mn_{n}", 60, "Minute", $"Parent.Width - 30 - {w}"));
@@ -47254,6 +47362,10 @@ public sealed partial class PowerAppsYaml
             foreach (var k in new[] { "ChevronBackground", "ChevronHoverBackground" }) if (Get(input, k) is null) Set(input, k, TitleFill);
             foreach (var k in new[] { "ChevronFill", "ChevronHoverFill" }) if (Get(input, k) is null) Set(input, k, "RGBA(255, 255, 255, 1)");
         }
+        // (fix215) The other controls that show a colour take the theme's too: a radio's dot, a toggle's on side, a tick.
+        if (input.Control == Radio && Get(input, "RadioSelectionFill") is null) Set(input, "RadioSelectionFill", TitleFill);
+        if (input.Control == Toggle) { if (Get(input, "TrueFill") is null) Set(input, "TrueFill", TitleFill); if (Get(input, "TrueHoverFill") is null) Set(input, "TrueHoverFill", TitleFill); }
+        if (input.Control == CheckBox && Get(input, "CheckmarkFill") is null) Set(input, "CheckmarkFill", TitleFill);
         if (input.Control == DatePicker)
         {
             if (Get(input, "IconBackground") is null) Set(input, "IconBackground", TitleFill);
@@ -48788,9 +48900,9 @@ public static class PowerAppsYamlCheck
         ["Classic/Button"] = (new string[0], new[] { "Text", "OnSelect", "AutoDisableOnSelect" }),
         ["Classic/TextInput"] = (new string[0], new[] { "Default", "HintText", "Mode", "Format", "MaxLength", "OnChange", "OnSelect", "Reset", "DelayOutput", "Clear", "EnableSpellCheck", "VirtualKeyboardMode" }),
         ["Classic/DatePicker"] = (new string[0], new[] { "IconBackground", "IconFill", "DefaultDate", "Format", "OnChange", "OnSelect", "Reset", "IsEditable", "StartYear", "EndYear", "StartOfWeek", "InputTextPlaceholder", "DateTimeZone", "Language" }),
-        ["Classic/Radio"] = (new string[0], new[] { "Items", "Default", "Layout", "OnChange", "OnSelect", "Reset", "RadioSize" }),
-        ["Classic/CheckBox"] = (new string[0], new[] { "Text", "Default", "OnCheck", "OnUncheck", "OnSelect", "Reset", "CheckboxSize" }),
-        ["Classic/Toggle"] = (new string[0], new[] { "Default", "OnChange", "OnCheck", "OnUncheck", "OnSelect", "Reset", "TrueText", "FalseText", "ShowLabel" }),
+        ["Classic/Radio"] = (new string[0], new[] { "Items", "Default", "Layout", "OnChange", "OnSelect", "Reset", "RadioSize", "RadioSelectionFill", "RadioBackgroundFill", "RadioBorderColor" }),
+        ["Classic/CheckBox"] = (new string[0], new[] { "Text", "Default", "OnCheck", "OnUncheck", "OnSelect", "Reset", "CheckboxSize", "CheckmarkFill", "CheckboxBackgroundFill", "CheckboxBorderColor" }),
+        ["Classic/Toggle"] = (new string[0], new[] { "Default", "OnChange", "OnCheck", "OnUncheck", "OnSelect", "Reset", "TrueText", "FalseText", "ShowLabel", "TrueFill", "FalseFill", "HandleFill", "TrueHoverFill", "FalseHoverFill" }),
         ["Classic/RichTextEditor"] = (new string[0], new[] { "Default", "OnChange", "Reset" }),
         ["Classic/ComboBox"] = (new string[0], new[] { "ChevronDisabledBackground", "ChevronDisabledFill", "ChevronBackground", "ChevronFill", "ChevronHoverBackground", "ChevronHoverFill", "Items", "DefaultSelectedItems", "DisplayFields", "SearchFields", "SelectMultiple", "IsSearchable", "OnChange", "OnSelect", "Reset", "InputTextPlaceholder" }),
         ["Classic/DropDown"] = (new string[0], new[] { "ChevronDisabledBackground", "ChevronDisabledFill", "ChevronBackground", "ChevronFill", "ChevronHoverBackground", "ChevronHoverFill", "Items", "Default", "AllowEmptySelection", "OnChange", "OnSelect", "Reset" }),
