@@ -1101,6 +1101,13 @@ public sealed class Target
 {
     public string? SiteUrl { get; set; }
     public string? ListName { get; set; }
+    /// <summary>(fix215) People, groups, e-mail addresses, sites and lists named in the workflows and forms, each kept or replaced
+    /// (Find and pick › People and addresses): applied to every flow and app made.</summary>
+    public List<Toolkit.Core.Nintex.NxReplace> Replacements { get; set; } = new();
+    /// <summary>The destination's e-mail domain (a person's account name made an address there: DOMAIN\jsmith → jsmith@…).</summary>
+    public string? EmailDomain { get; set; }
+    /// <summary>(fix215) A form's own list, picked on Find and pick (its key → the list's title): wins over everything else.</summary>
+    public Dictionary<string, string> ItemLists { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Old site address → new one (a SharePoint Server site moved to SharePoint Online).</summary>
     public Dictionary<string, string> SiteMap { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
@@ -1208,6 +1215,9 @@ public sealed class ItemResult
     public string Made { get; set; } = "";
     public string? Site { get; set; }
     public string? List { get; set; }
+    /// <summary>(fix215) A list's form with no list found (its export names it only by an ID that isn't on the site): it becomes
+    /// a start form, bound to nothing, unless its list is picked.</summary>
+    public bool NeedsList { get; set; }
     /// <summary>full, changed, partial or none (as the conversion engine says).</summary>
     public string Status { get; set; } = "";
     public string Becomes { get; set; } = "";
@@ -1238,6 +1248,8 @@ public sealed class Result
     public string ReportMarkdown { get; set; } = "";
     /// <summary>File name → base64.</summary>
     public Dictionary<string, string> Files { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>(fix215) People, groups, addresses, sites and lists the items name, to keep or replace.</summary>
+    public List<Toolkit.Core.Nintex.NxFoundName> Names { get; set; } = new();
     /// <summary>The first item's kind (nintex-form, nintex-workflow, unknown), for the agent's one-file conversations.</summary>
     public string Kind => Items.Count == 0 ? "unknown" : Items[0].Kind;
     public int GapCount => Gaps.Count;
@@ -1278,6 +1290,10 @@ public sealed class Converter
         // (fix215) A list's form whose export names its list only by its ID (Nintex Forms for SharePoint, the responsive
         // designer): the list's title read from the site, so it's converted as the list's form (a browse screen and an edit
         // form bound to the list's columns), not as a start form bound to nothing.
+        // (fix215) A form's own list, picked on Find and pick: first of all.
+        if (target?.ItemLists is { Count: > 0 } own)
+            foreach (var i in inv.Items.Where(i => i.Kind == NxKind.Form))
+                if (own.TryGetValue(i.Key, out var l) && l is { Length: > 0 }) i.List = l;
         // A list picked on Connect wins: a production form's list ID isn't on the development site it's pointed at (same title,
         // another ID), so the ID is looked up only when no list is given.
         if (FetchListTitle is { } title && target?.ListName is not { Length: > 0 })
@@ -1299,7 +1315,10 @@ public sealed class Converter
         // the exports, so the form is bound to the list's real columns (fix182: items opened with "Could not find field").
         if (FetchColumns is { } fetch)
             foreach (var (site, listName) in inv.Items.Where(i => i.Kind == NxKind.Form && !string.IsNullOrEmpty(i.List))
-                         .Select(i => ((i.SiteUrl is { Length: > 0 } su ? su : target?.SiteUrl ?? "").TrimEnd('/'), i.List!)).Distinct().ToList())
+                         // (fix215) The destination's list (Connect's site), where the app reads and saves: the export's own site
+                         // (production) had columns of other types than the development list's, and the app's cards were refused
+                         // ("Expected Record value", "Expected Text value").
+                         .Select(i => ((target?.SiteUrl is { Length: > 0 } ts ? ts : i.SiteUrl ?? "").TrimEnd('/'), i.List!)).Distinct().ToList())
             {
                 if (inv.ListColumns.ContainsKey(listName)) continue;
                 if (site.Length == 0) { inv.Notes.Add($"The columns of the list “{listName}” weren't read from SharePoint: no site is given (Target › SharePoint site). Its forms are bound by the names in the export; give the site, or add the file Export-ListColumns.ps1 writes."); continue; }
@@ -1310,10 +1329,10 @@ public sealed class Converter
                 if (got.Json is null && got.Why is null)
                 {
                     got = fetch(site, listName);
-                    lock (ColumnsCache) ColumnsCache[key] = (got.Json, got.Why, DateTime.UtcNow);
+                    if (got.Json is not null) lock (ColumnsCache) ColumnsCache[key] = (got.Json, got.Why, DateTime.UtcNow);   // (fix215: a failure not kept: signed in to SharePoint since, it's read)
                 }
                 if (got.Json is { } json) NxPackages.Add(inv, $"{listName} columns (read from SharePoint).json", json);
-                else inv.Notes.Add($"The columns of the list “{listName}” couldn't be read from SharePoint ({got.Why}). Its forms are bound by the names in the export: if an item opens with “Could not find field”, add the file Export-ListColumns.ps1 writes to the exports and convert again.");
+                else inv.Notes.Add($"The columns of the list “{listName}” couldn't be read from SharePoint ({got.Why}). Its forms are bound by the names and kinds in the export, which can differ from the list's (Studio then shows errors such as “Expected Record value” on the cards): sign in to SharePoint (Connect › Sign in to SharePoint) and convert again, or add the file Export-ListColumns.ps1 writes to the exports.");
             }
         return inv;
     }
@@ -1336,10 +1355,25 @@ public sealed class Converter
         if (rules.MaxFlowActions is < 60 or > 500) throw new BadRequest("The action limit (maxFlowActions) is a number from 60 to 500.");
         if (rules.Tolerance is < 0 or > 50) throw new BadRequest("The tolerance is a number from 0 to 50 actions.");
         var map = target?.SiteMap ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // (fix215) People, groups, addresses, sites and lists kept or replaced (Find and pick › People and addresses).
+        var replacements = (target?.Replacements ?? new()).Where(r => r.From.Length > 0 && r.To.Length > 0 && !r.From.Equals(r.To, StringComparison.Ordinal)).ToList();
+        var people = replacements.Where(r => r.Kind is "person" or "group" or "email").GroupBy(r => r.From, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last().To, StringComparer.OrdinalIgnoreCase);
+        var sites = replacements.Where(r => r.Kind == "site").OrderByDescending(r => r.From.Length).ToList();
+        string? SiteOf(string url)
+        {
+            if (map.TryGetValue(url.TrimEnd('/'), out var to)) return to.TrimEnd('/');
+            foreach (var r in sites)
+                if (url.TrimEnd('/').Equals(r.From.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) || url.StartsWith(r.From.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase))
+                    return r.To.TrimEnd('/') + url.TrimEnd('/')[r.From.TrimEnd('/').Length..];
+            return null;
+        }
         return new NxConvertOptions
         {
             DefaultSite = target?.SiteUrl?.TrimEnd('/'),
-            SiteFor = url => map.TryGetValue(url.TrimEnd('/'), out var to) ? to.TrimEnd('/') : null,
+            SiteFor = SiteOf,
+            Person = who => people.TryGetValue(System.Text.RegularExpressions.Regex.Replace(who ?? "", @"^i:0[#e]\.[wft]\|", ""), out var to) ? to : null,
+            Replacements = replacements,
+            FinishFor = key => replacements.Count == 0 ? null : def => NxEdits.Replace(def, replacements),
             // (fix215) A picture shown at its own size: that size read from the picture with the signed-in account.
             ImageSize = url => FetchImageSize is { } fis ? ImageSizes.GetOrAdd(url, u => fis(u)) : null,
             ListFields = NxConverter.ListFieldsOf(inv),
@@ -1411,7 +1445,7 @@ public sealed class Converter
                 apps[item.Key] = app;
                 var r = new ItemResult
                 {
-                    Key = item.Key, Name = app.Name, Kind = "nintex-form", Made = item.Made, Site = item.SiteUrl, List = item.List, Status = app.Status,
+                    Key = item.Key, Name = app.Name, Kind = "nintex-form", Made = item.Made, Site = item.SiteUrl, List = item.List, NeedsList = string.IsNullOrEmpty(item.List) && !string.IsNullOrEmpty(item.ListId), Status = app.Status,
                     Becomes = item.List is { Length: > 0 } l ? $"A canvas app over the SharePoint list '{l}'"
                         : item.ListId is { Length: > 0 } ? "A start form, bound to nothing: its list is named only by ID (give the site on Connect and pick its list, then read the files again)"
                         : "A canvas app that starts its workflow's flow",
@@ -1438,6 +1472,8 @@ public sealed class Converter
         var res = new Result { Items = Picked(c.Items, req), Notes = inv.Notes.ToList() };
         res.Gaps.AddRange(res.Items.SelectMany(i => i.Gaps.Select(g => $"{i.Name}: {g}")));
         if (inv.Items.Count == 0) res.Gaps.Add("No Nintex form or workflow was found in the file.");
+        // (fix215) The people, groups, addresses, sites and lists the items name, to keep or replace before converting.
+        try { res.Names = NxEdits.Find(inv, req.Target?.Replacements ?? new(), req.Target?.EmailDomain, co.SiteFor); } catch (Exception) { }
         res.ReportMarkdown = Report("Pre-check", res, null);
         res.Files["report.md"] = B64(res.ReportMarkdown);
         res.CardsJson = Cards.Build(res, inv, req, null, null);
@@ -1945,6 +1981,9 @@ public sealed class PowerPlatform
     volatile HashSet<string> _known = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Values for environment variables the environment already has, set once their import has succeeded.</summary>
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Url, List<(string Schema, string Value)> Values)> _afterImport = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>(fix215) Imports whose flows are to stay off: Dataverse turns a solution's flows on when their connection
+    /// references are given connections at import, whatever the solution says, so they're turned off once it's done.</summary>
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _keepOff = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Brings the app's window back to the front after the browser sign-in.</summary>
     public Action? BringToFront { get; set; }
@@ -2536,6 +2575,7 @@ public sealed class PowerPlatform
         var j = await Post(url + "/api/data/v9.2/ImportSolutionAsync", token, body);
         var jobId = (string)body["ImportJobId"]!;
         if (later.Count > 0) _afterImport[jobId] = (url, later);
+        if (!flowsOn) _keepOff[jobId] = true;
         return new { asyncOperationId = (string?)j["AsyncOperationId"], importJobId = jobId };
     }
 
@@ -2575,6 +2615,25 @@ public sealed class PowerPlatform
                 var s = await Get($"{url}/api/data/v9.2/solutions?$select=solutionid&$filter=uniquename eq '{uniqueName.Replace("'", "''")}'", token);
                 var id = (string?)s["value"]?.AsArray().FirstOrDefault()?["solutionid"];
                 if (id is not null && _store.Settings.EnvironmentId is { Length: > 0 } env) link = $"{C.Maker}/environments/{env}/solutions/{id}";
+                // (fix215) Flows to stay off: each of the solution's cloud flows that the import turned on, turned off.
+                if (id is not null && _keepOff.TryRemove(importJobId, out _))
+                {
+                    var comps = await Get($"{url}/api/data/v9.2/solutioncomponents?$select=objectid&$filter=_solutionid_value eq {id} and componenttype eq 29", token);
+                    var stillOn = new List<string>();
+                    foreach (var c in comps["value"]?.AsArray() ?? [])
+                    {
+                        if (!Guid.TryParse((string?)c?["objectid"], out var wid)) continue;
+                        try
+                        {
+                            var w = await Get($"{url}/api/data/v9.2/workflows({wid})?$select=statecode,category,name", token);
+                            if ((int?)w["category"] != 5 || (int?)w["statecode"] != 1) continue;
+                            using var off = new HttpRequestMessage(HttpMethod.Patch, $"{url}/api/data/v9.2/workflows({wid})") { Content = new StringContent(new JsonObject { ["statecode"] = 0, ["statuscode"] = 1 }.ToJsonString(), Encoding.UTF8, "application/json") };
+                            await Send(off, token);
+                        }
+                        catch (Exception ex) { stillOn.Add(ex.Message); }
+                    }
+                    if (stillOn.Count > 0) error = (error is null ? "" : error + " ") + $"The solution was imported, but {stillOn.Count} flow(s) couldn't be turned off (turn them off in the solution): {stillOn[0]}";
+                }
             }
             catch { }
             link ??= _store.Settings.EnvironmentId is { Length: > 0 } e ? $"{C.Maker}/environments/{e}/solutions" : C.Maker;
@@ -2957,7 +3016,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215c";
+    public const string BuildTag = "fix215g";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -4914,6 +4973,14 @@ a.lnk{color:var(--accent);cursor:pointer;text-decoration:none}a.lnk:hover{text-d
 .pager{display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:10px}
 .pager select{width:auto}
 .pubsum{display:flex;align-items:center;gap:10px;margin-top:14px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r)}
+.dd{position:relative}
+.dd input{padding-right:34px}
+.dd .ddb{position:absolute;right:1px;top:1px;bottom:1px;width:32px;border:0;border-left:1px solid var(--line);background:transparent;cursor:pointer;font-size:12px;color:var(--muted,#666)}
+.dd .ddp{position:absolute;left:0;right:0;top:calc(100% + 2px);background:var(--card,#fff);border:1px solid var(--line);border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.14);max-height:300px;overflow:auto;z-index:40;display:none}
+.dd.open .ddp{display:block}
+.dd .ddo{padding:7px 12px;cursor:pointer;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dd .ddo:hover,.dd .ddo.on{background:rgba(15,108,189,.09)}
+.dd .ddn{padding:8px 12px;font-size:13px;color:var(--muted,#666)}
 </style>
 </head>
 <body>
@@ -4976,7 +5043,8 @@ function siteMap() {
 }
 function base(withRules) {
   const b = { items: S.files.map(f => ({ fileName: f.fileName, fileContent: f.fileContent })),
-    target: { siteUrl: S.siteUrl.trim() || null, listName: S.listName.trim() || null, siteMap: siteMap() }, include: S.include };
+    target: { siteUrl: S.siteUrl.trim() || null, listName: S.listName.trim() || null, siteMap: siteMap(), itemLists: S.itemLists || {},
+      replacements: Object.entries(S.repl || {}).filter(([, to]) => (to || "").trim()).map(([k, to]) => ({ kind: k.split("|")[0], from: k.slice(k.indexOf("|") + 1), to: to.trim() })), emailDomain: (S.emailDomain || "").trim() || null }, include: S.include };
   if (S.pick.size) b.pick = [...S.pick];
   if (withRules) b.options = S.rules;
   return b;
@@ -5018,12 +5086,18 @@ function loadSols(step) {
     .catch(e => { S.solsFailed = e.message || String(e); if (!step || S.page === step) render(); });
 }
 // One of the environment's publishers, or a new one: the picker, used on Connect (the default for this PC) and on Package.
+// An existing publisher's name, prefix and option prefix are its own: kept in step, so the import can't be refused for a different
+// prefix (also while the picker is folded away on Package, fix215).
+function syncPub(o) {
+  const pubs = (S.sols?.publishers || []).filter(x => x.uniqueName && x.prefix);
+  const known = o.publisherUniqueName ? pubs.find(x => x.uniqueName.toLowerCase() === String(o.publisherUniqueName).toLowerCase()) : null;
+  if (known) Object.assign(o, { publisher: known.name, publisherUniqueName: known.uniqueName, prefix: known.prefix, optionValuePrefix: known.optionValuePrefix ?? null });
+  return known;
+}
 function pubBlock(o, p) {
   const env = S.pp?.signedIn && S.pp.environment ? S.pp.environment.name : null;
   const pubs = (S.sols?.publishers || []).filter(x => x.uniqueName && x.prefix);
-  const known = o.publisherUniqueName ? pubs.find(x => x.uniqueName.toLowerCase() === String(o.publisherUniqueName).toLowerCase()) : null;
-  // An existing publisher's name, prefix and option prefix are its own: kept in step, so the import can't be refused for a different prefix.
-  if (known) Object.assign(o, { publisher: known.name, publisherUniqueName: known.uniqueName, prefix: known.prefix, optionValuePrefix: known.optionValuePrefix ?? null });
+  const known = syncPub(o);
   const hint = !env ? `Sign in to Power Platform and choose an environment at the top to pick one of its publishers. Until then a new publisher is made from the boxes below.`
     : S.solsFailed ? `The publishers in ${esc(env)} couldn't be read (${esc(S.solsFailed)}). <a class="lnk" data-act="loadSols">Try again</a>`
     : !S.sols ? `Reading the publishers in ${esc(env)}…`
@@ -5179,6 +5253,30 @@ function pView(m) {
   wireImport();
 }
 
+// (fix215) A drop-down of a site's lists that also takes a typed name: the browser's own list (datalist) was hard to read.
+function listDrop(dd, items, set) {
+  if (!dd) return;
+  const inp = dd.querySelector("input"), pane = dd.querySelector(".ddp"), btn = dd.querySelector(".ddb");
+  let on = -1;
+  const draw = (all) => {
+    const q = all ? "" : inp.value.trim().toLowerCase(), list = items().filter(l => !q || l.toLowerCase().includes(q));
+    on = -1;
+    pane.innerHTML = list.length ? list.map(l => `<div class="ddo" title="${esc(l)}">${esc(l)}</div>`).join("")
+      : `<div class="ddn">${items().length ? "No list matches: the name you type is used as it is." : "No lists read yet: give the site, then Load the site's lists (or type the list's name)."}</div>`;
+    pane.querySelectorAll(".ddo").forEach(o => o.onmousedown = (e) => { e.preventDefault(); inp.value = o.textContent; set(inp.value); dd.classList.remove("open"); inp.dispatchEvent(new Event("change")); });
+  };
+  inp.addEventListener("focus", () => { draw(true); dd.classList.add("open"); });
+  inp.addEventListener("input", () => { draw(false); dd.classList.add("open"); set(inp.value); });
+  inp.addEventListener("blur", () => setTimeout(() => dd.classList.remove("open"), 120));
+  inp.addEventListener("keydown", (e) => {
+    const os = [...pane.querySelectorAll(".ddo")];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); dd.classList.add("open"); on = Math.max(0, Math.min(os.length - 1, on + (e.key === "ArrowDown" ? 1 : -1))); os.forEach((o, k) => o.classList.toggle("on", k === on)); os[on]?.scrollIntoView({ block: "nearest" }); }
+    else if (e.key === "Enter" && on >= 0 && os[on]) { e.preventDefault(); inp.value = os[on].textContent; set(inp.value); dd.classList.remove("open"); inp.dispatchEvent(new Event("change")); }
+    else if (e.key === "Escape") dd.classList.remove("open");
+  });
+  btn.onmousedown = (e) => { e.preventDefault(); if (dd.classList.contains("open")) dd.classList.remove("open"); else { inp.focus(); draw(true); dd.classList.add("open"); } };
+}
+
 // ---------------------------------------------------------------- 1 Connect
 function pConnect(m) {
   m.innerHTML = `
@@ -5196,7 +5294,7 @@ function pConnect(m) {
     <label class="f">SharePoint site</label><input type="text" id="siteUrl" placeholder="https://yourtenant.sharepoint.com/sites/YourSite" value="${esc(S.siteUrl)}">
     <p class="small muted" style="margin:4px 0 14px">Paste the site's address from the browser (up to the site name). Leave blank to keep the addresses in the exports.</p>
     <div class="grid">
-      <div><label class="f">List <span class="muted small">(for forms whose export names no list or only its ID)</span></label><input type="text" id="listName" list="listOpts" autocomplete="off" placeholder="Give the site, then pick its list" value="${esc(S.listName)}"><datalist id="listOpts">${(S.siteLists || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
+      <div><label class="f">List <span class="muted small">(for forms whose export names no list or only its ID)</span></label><div class="dd" id="listDd"><input type="text" id="listName" autocomplete="off" placeholder="Give the site, then pick its list (or type its name)" value="${esc(S.listName)}"><button type="button" class="ddb" tabindex="-1" title="Show the site's lists">▼</button><div class="ddp"></div></div>
         <div class="small muted" id="listsMsg" style="margin-top:4px">${esc(S.listsMsg || "")} <a class="lnk" id="loadLists">Load the site's lists</a> · <a class="lnk" id="spSignIn" title="Opens SharePoint in a window of the app: sign in there once, and the site's lists, columns and pictures are read as you">Sign in to SharePoint</a></div></div>
       <div><label class="f">Flows after import</label><select id="flowsOn"><option value="false">Off until tested (recommended)</option><option value="true">Turned on</option></select></div>
     </div>
@@ -5226,10 +5324,10 @@ function pConnect(m) {
       S.siteLists = r.lists || [];
       S.listsMsg = r.why ? "Couldn't read the lists: " + r.why + "." : S.siteLists.length + " lists on the site: click the box to pick one.";
     } catch (e) { S.siteLists = []; S.listsMsg = "Couldn't read the lists: " + (e.message || e) + "."; }
-    $("listOpts").innerHTML = S.siteLists.map(l => `<option value="${esc(l)}">`).join("");
     $("listsMsg").firstChild.textContent = S.listsMsg + " ";
   };
   $("loadLists").onclick = loadLists;
+  listDrop($("listDd"), () => S.siteLists || [], (v) => { S.listName = v; });
   $("spSignIn").onclick = async () => {
     keep();
     if (!S.siteUrl.trim()) { $("listsMsg").firstChild.textContent = "Give the site first. "; return; }
@@ -5270,8 +5368,10 @@ function pPick(m) {
   const key = (i) => F.group === "list" ? (i.list || "No list") : F.group === "kind" ? kindName(i.kind) : F.group === "complexity" ? (cardItem(S.cards, i.id).complexity || "") : "";
   const groups = {}; for (const i of shown) (groups[key(i)] ??= []).push(i);
   const forms = items.filter(i => i.kind === "nintex-form").length, wfs = items.filter(i => i.kind === "nintex-workflow").length;
+  const needs = items.filter(i => i.needsList && !(S.itemLists || {})[i.key]);
   m.innerHTML = `
   <h2>Find and pick</h2><p class="lead">Found ${forms} form(s) and ${wfs} workflow(s) · <b>${S.pick.size}</b> picked.</p>
+  ${needs.length ? `<div class="msg warn"><b>${needs.length} form(s) need their list.</b> Their export names the list only by its ID, and that ID isn't on ${esc(S.siteUrl || "the site")} (a production form pointed at a development site). Pick each one's list in the List column below${(S.siteLists || []).length ? "" : " (Connect › Load the site's lists first)"}. Without it, a form becomes a start form: not tied to the list, so there's no list screen, records' values don't show, and there's no attachments box.</div>` : ""}
   <div class="card">
     <div class="grid4">
       <div><label class="f">Kind</label><select id="fKind"><option value="all">All</option><option value="form">Forms</option><option value="workflow">Workflows</option></select></div>
@@ -5282,16 +5382,46 @@ function pPick(m) {
     <table style="margin-top:14px"><thead><tr><th style="width:32px"><input type="checkbox" id="all" ${shown.length && shown.every(i => S.pick.has(i.id)) ? "checked" : ""}></th><th>Name</th><th>Kind</th><th>List</th><th>Size</th><th>Complexity</th><th>Result</th></tr></thead>
     <tbody>${Object.entries(groups).map(([g, list]) => (F.group !== "none" ? `<tr class="grp"><td colspan="7">${esc(g)} · ${list.length}</td></tr>` : "") + list.map(i => {
       const c = cardItem(S.cards, i.id);
-      return `<tr><td><input type="checkbox" data-pick="${i.id}" ${S.pick.has(i.id) ? "checked" : ""}></td><td>${esc(i.name)}</td><td>${kindName(i.kind)}</td><td>${esc(i.list || "")}</td><td>${esc(c.size || i.total)}</td><td>${cplxPill(c.complexity)}</td><td>${statusPill(i.status)}</td></tr>`;
+      return `<tr><td><input type="checkbox" data-pick="${i.id}" ${S.pick.has(i.id) ? "checked" : ""}></td><td>${esc(i.name)}</td><td>${kindName(i.kind)}</td><td>${i.needsList || (S.itemLists || {})[i.key] ? `<div class="dd" data-ddkey="${esc(i.key)}" style="min-width:220px"><input type="text" autocomplete="off" placeholder="Pick its list" value="${esc((S.itemLists || {})[i.key] || "")}"${(S.itemLists || {})[i.key] ? "" : ' style="border-color:var(--warn)"'}><button type="button" class="ddb" tabindex="-1">▼</button><div class="ddp"></div></div>${(S.suggested || {})[i.key] ? `<div class="small muted">Suggested by its name: check it</div>` : ""}` : esc(i.list || "")}</td><td>${esc(c.size || i.total)}</td><td>${cplxPill(c.complexity)}</td><td>${statusPill(i.status)}</td></tr>`;
     }).join("")).join("") || `<tr><td colspan="7" class="muted">Nothing matches the filters.</td></tr>`}</tbody></table>
     <p class="small muted" style="margin-bottom:0">A workflow's forms and the workflows it runs come along with it.</p>
   </div>
+  ${namesCard()}
   <div class="bar"><button data-go="connect">Back</button><span class="sp"></span><button class="pr" data-act="precheck" ${S.pick.size ? "" : "disabled"}>Pre-check ${S.pick.size} picked</button></div>`;
   $("fKind").value = F.kind; $("fShow").value = F.show; $("fGroup").value = F.group;
   for (const [id, k] of [["fKind", "kind"], ["fShow", "show"], ["fGroup", "group"]]) $(id).onchange = (e) => { F[k] = e.target.value; render(); };
   $("fQ").oninput = (e) => { F.q = e.target.value; clearTimeout(pPick.t); pPick.t = setTimeout(() => { render(); const q = $("fQ"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); };
   $("all").onchange = (e) => { for (const i of shown) e.target.checked ? S.pick.add(i.id) : S.pick.delete(i.id); S.pre = S.compare = S.out = null; render(); };
+  m.querySelectorAll("[data-repl]").forEach(el => el.onchange = () => { S.repl = { ...(S.repl || {}) }; if (el.value.trim()) S.repl[el.dataset.repl] = el.value.trim(); else delete S.repl[el.dataset.repl]; S.pre = S.compare = S.out = null; });
+  if ($("namesQ")) $("namesQ").oninput = (e) => { S.namesQ = e.target.value; clearTimeout(pPick.n); pPick.n = setTimeout(() => { render(); const q = $("namesQ"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); };
+  if ($("emailDomain")) $("emailDomain").onchange = (e) => { S.emailDomain = e.target.value.trim(); S.pre = S.compare = S.out = null; };
+  m.querySelectorAll("[data-ddkey]").forEach(dd => {
+    const key = dd.dataset.ddkey, set = (v) => { if (S.suggested) delete S.suggested[key]; S.itemLists = { ...(S.itemLists || {}) }; if (v.trim()) S.itemLists[key] = v.trim(); else delete S.itemLists[key]; S.pre = S.compare = S.out = null; };
+    listDrop(dd, () => S.siteLists || [], set);
+    dd.querySelector("input").addEventListener("change", () => render());
+  });
   m.querySelectorAll("[data-pick]").forEach(el => el.onchange = () => { el.checked ? S.pick.add(el.dataset.pick) : S.pick.delete(el.dataset.pick); S.pre = S.compare = S.out = null; render(); });
+}
+
+// (fix215) The people, groups, e-mail addresses, sites and lists the workflows and forms name: each kept as it is or replaced
+// (another person, the new site), in every flow and app made.
+function namesCard() {
+  const all = S.analysis?.names || [];
+  if (!all.length) return "";
+  const kinds = [["person", "People"], ["group", "Groups"], ["email", "E-mail addresses"], ["site", "Sites"], ["list", "Lists"], ["text", "Other text"]];
+  const K = S.namesKind && all.some(x => x.kind === S.namesKind) ? S.namesKind : (kinds.find(([k]) => all.some(x => x.kind === k)) || ["person"])[0];
+  const rows = all.filter(x => x.kind === K && (!S.namesQ || (x.from + " " + (S.repl || {})[x.kind + "|" + x.from]).toLowerCase().includes(S.namesQ.toLowerCase())));
+  const changed = Object.values(S.repl || {}).filter(v => (v || "").trim()).length;
+  return `<div class="card"><h3 style="margin-top:0">People and addresses</h3>
+    <p class="small muted" style="margin-top:0">Everyone and everything the picked items name. Leave a box empty to keep it as it is, or type who or what it becomes (another person's e-mail, the new site's address). ${changed ? `<b>${changed} replaced.</b>` : ""}</p>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">${kinds.filter(([k]) => all.some(x => x.kind === k)).map(([k, t]) => `<button class="${k === K ? "pr" : ""}" data-act="namesKind" data-k="${k}">${t} · ${all.filter(x => x.kind === k).length}</button>`).join("")}
+      <span class="sp" style="flex:1"></span><input type="text" id="namesQ" placeholder="Find" value="${esc(S.namesQ || "")}" style="width:200px">
+      ${all.some(x => x.suggested) ? `<button data-act="namesSuggest" title="Fill each empty box with the suggestion shown">Use the suggestions</button>` : ""}</div>
+    ${K === "person" || K === "email" ? `<div style="margin-bottom:10px;display:flex;gap:8px;align-items:center"><span class="small muted">E-mail domain at the destination</span><input type="text" id="emailDomain" placeholder="contoso.com (DOMAIN\\jsmith becomes jsmith@contoso.com)" value="${esc(S.emailDomain || "")}" style="width:360px"></div>` : ""}
+    <div style="max-height:420px;overflow:auto"><table><thead><tr><th>${esc((kinds.find(([k]) => k === K) || [, ""])[1])} found</th><th style="width:70px">Times</th><th>Used in</th><th style="width:38%">Becomes (empty: kept)</th></tr></thead><tbody>
+    ${rows.map(x => `<tr><td style="word-break:break-all">${esc(x.from)}</td><td>${x.count}</td><td class="small muted">${esc((x.in || []).slice(0, 2).join(", "))}${(x.in || []).length > 2 ? ` +${x.in.length - 2}` : ""}</td>
+      <td><input type="text" data-repl="${esc(x.kind + "|" + x.from)}" value="${esc((S.repl || {})[x.kind + "|" + x.from] || "")}" placeholder="${esc(x.suggested ? "Suggested: " + x.suggested : "Kept as it is")}"></td></tr>`).join("") || `<tr><td colspan="4" class="muted">Nothing matches.</td></tr>`}
+    </tbody></table></div></div>`;
 }
 
 // ---------------------------------------------------------------- 3 Pre-check
@@ -5437,10 +5567,10 @@ function pPackage(m) {
   <div class="card"><h3 style="margin-top:0">How it ships</h3>
     <div class="ships">${SHIPS.map(([k, t, d]) => `<div class="ship ${so.mode === k ? "on" : ""}" data-act="ship" data-k="${k}"><b>${t}</b><span class="small muted">${d}</span></div>`).join("")}</div>
     ${so.mode === "existing" ? (S.pp?.signedIn && S.pp.environment
-      ? (S.sols ? `<div style="margin-top:14px"><label class="f">Solution in ${esc(S.pp.environment.name)}</label><select id="solSel"><option value="">Choose a solution…</option>${S.sols.solutions.map(x => `<option value="${esc(x.uniqueName)}" ${x.uniqueName === so.uniqueName ? "selected" : ""}>${esc(x.displayName)} (${esc(x.uniqueName)}) · ${esc(x.version)} · ${esc(x.publisher)}</option>`).join("")}</select></div>`
+      ? (S.sols ? `<div style="margin-top:14px"><label class="f">Solution in ${esc(S.pp.environment.name)}</label><div class="dd" id="solDd"><input type="text" autocomplete="off" placeholder="Type to find a solution (${S.sols.solutions.length})" value="${esc((S.sols.solutions.find(x => x.uniqueName === so.uniqueName) && solLabel(S.sols.solutions.find(x => x.uniqueName === so.uniqueName))) || "")}"><button type="button" class="ddb" tabindex="-1" title="Show the solutions">▼</button><div class="ddp"></div></div></div>`
         : `<p style="margin-top:14px"><a class="lnk" data-act="loadSols">Load the solutions in ${esc(S.pp.environment.name)}</a></p>`)
       : `<p class="small muted" style="margin-top:14px">Sign in and choose an environment at the top to pick the solution from a list.</p>`) : ""}
-    ${so.mode !== "existing" ? (so.publisherUniqueName && !S.pubOpen ? `<div class="pubsum"><span class="small muted">Publisher</span><b>${esc(so.publisher || so.publisherUniqueName)}</b><span class="small muted">${esc(so.publisherUniqueName)} · prefix ${esc(so.prefix)} · from Connect</span><span class="sp" style="flex:1"></span><a class="lnk" data-act="pubOpen">Change</a></div>`
+    ${so.mode !== "existing" ? (so.publisherUniqueName && !S.pubOpen && (syncPub(so), true) ? `<div class="pubsum"><span class="small muted">Publisher</span><b>${esc(so.publisher || so.publisherUniqueName)}</b><span class="small muted">${esc(so.publisherUniqueName)} · prefix ${esc(so.prefix)} · from Connect</span><span class="sp" style="flex:1"></span><a class="lnk" data-act="pubOpen">Change</a></div>`
       : pubBlock(so, "k") + (so.publisherUniqueName ? `<p class="small" style="margin:6px 0 0"><a class="lnk" data-act="pubOpen">Hide the publisher</a></p>` : "")) : `<dl class="facts" style="margin-top:14px"><dt>Publisher</dt><dd>${so.publisher ? `${esc(so.publisher)}${so.publisherUniqueName ? ` (${esc(so.publisherUniqueName)})` : ""} · prefix ${esc(so.prefix)}` : "the chosen solution's"}</dd></dl>`}
     <div class="grid" style="margin-top:14px">
       <div><label class="f">Solution unique name ${so.mode === "existing" ? "(its exact name)" : ""}</label><input type="text" id="uniq" placeholder="CapitalProjects" value="${esc(so.uniqueName)}"></div>
@@ -5451,7 +5581,7 @@ function pPackage(m) {
     <label class="chk"><input type="checkbox" id="called" ${so.bringCalledWorkflows ? "checked" : ""}><span>Add the workflows the chosen ones run</span></label>
     <dl class="facts" style="margin-top:10px"><dt>Import as</dt><dd>Unmanaged into Dev (export managed for Test and Production)</dd><dt>Flows after import</dt><dd>${S.flowsOn ? "Turned on" : "Off until tested"} (set on Connect)</dd><dt>Saved to</dt><dd>${esc(S.settings.outputFolder)}</dd></dl>
   </div>
-  <div class="card"><h3 style="margin-top:0">App colour</h3>
+  ${(S.analysis?.items || []).some(i => i.kind === "nintex-form" && S.pick.has(i.id)) ? `<div class="card"><h3 style="margin-top:0">App colour</h3>
     <p class="small muted" style="margin-top:0">The converted apps' colour: the title bar, buttons, page steps, drop-down arrows, date buttons, ticks and toggles. The form's own colour is used unless you choose one.</p>
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
       <label class="chk" style="margin:0"><input type="radio" name="thm" id="thmForm" ${S.rules?.controlChoices?.ThemeColor ? "" : "checked"}><span>The form's own colour</span></label>
@@ -5462,25 +5592,24 @@ function pPackage(m) {
     <div style="margin-top:12px;display:flex;align-items:center;gap:10px"><span class="small muted">Preview</span>
       <span style="display:inline-block;padding:6px 14px;border-radius:2px;color:#fff;background:${esc(S.rules?.controlChoices?.ThemeColor || "#742774")}">Submit</span>
       <span style="display:inline-flex;border:1px solid #605e5c"><span style="padding:5px 40px 5px 8px" class="small muted">Choose</span><span style="width:32px;background:${esc(S.rules?.controlChoices?.ThemeColor || "#742774")};color:#fff;text-align:center">⌄</span></span></div>
-  </div>
+  </div>` : ""}
   <div class="bar"><button data-go="compare">Back</button><span class="sp"></span><button class="pr" data-act="build">Approve and build package</button></div>`;
   const thm = async (c) => { S.rules = { ...S.rules, controlChoices: { ...S.rules.controlChoices, ThemeColor: c } }; try { S.rules = await api("PUT", "/api/rules", S.rules) || S.rules; } catch { } render(); };
-  $("thmForm").onchange = () => thm("");
-  $("thmMine").onchange = () => thm($("thmColor").value);
-  $("thmColor").onchange = () => thm($("thmColor").value);
+  if ($("thmForm")) { $("thmForm").onchange = () => thm(""); $("thmMine").onchange = () => thm($("thmColor").value); $("thmColor").onchange = () => thm($("thmColor").value); }   // (fix215: only when a form is converted)
   m.querySelectorAll("[data-gap]").forEach(el => el.onchange = () => sg.accepted[el.dataset.gap] = el.checked);
   m.querySelectorAll("[data-check]").forEach(el => el.onchange = () => { sg.checks = sg.checks.filter(c => c !== el.dataset.check); if (el.checked) sg.checks.push(el.dataset.check); });
   const keep = () => { sg.owner = $("owner").value; sg.comment = $("comment").value; Object.assign(so, { uniqueName: $("uniq").value.trim(), displayName: $("disp").value.trim(), version: $("ver").value.trim(), sharedConnectionReferences: $("share").checked, bringCalledWorkflows: $("called").checked }); };
   ["owner", "comment", "uniq", "disp", "ver", "share", "called"].forEach(id => $(id).addEventListener("change", keep));
   wirePub(so, "k", async () => { });
-  const ss = $("solSel");
-  if (ss) ss.onchange = () => {
-    const x = S.sols.solutions.find(v => v.uniqueName === ss.value); if (!x) return;
+  // (fix215) The environment's solutions searched as you type (a long list in a plain drop-down had no search).
+  listDrop($("solDd"), () => (S.sols?.solutions || []).map(solLabel), (lab) => {
+    const x = (S.sols?.solutions || []).find(v => solLabel(v) === lab); if (!x) return;
     const v = (x.version || "1.0.0.0").split(".").map(Number); while (v.length < 4) v.push(0); v[3] += 1;
     Object.assign(so, { uniqueName: x.uniqueName, displayName: x.displayName, publisher: x.publisher, publisherUniqueName: x.publisherUniqueName, prefix: x.prefix, optionValuePrefix: x.optionValuePrefix ?? null, version: v.join(".") });
-    render();
-  };
+    setTimeout(render, 0);
+  });
 }
+function solLabel(x) { return `${x.displayName} (${x.uniqueName}) · ${x.version} · ${x.publisher}`; }
 
 // ---------------------------------------------------------------- 7 Deploy and test
 function pDeploy(m) {
@@ -5697,6 +5826,8 @@ const ACT = {
   hFilter: (a) => { S.hFilter = a.dataset.k; S.hPage = 1; render(); },
   hPage: (a) => { S.hPage = Math.max(1, (S.hPage || 1) + Number(a.dataset.d)); render(); },
   pubOpen: () => { S.pubOpen = !S.pubOpen; render(); },
+  namesKind: (a) => { S.namesKind = a.dataset.k; render(); },
+  namesSuggest: () => { S.repl = { ...(S.repl || {}) }; for (const x of S.analysis?.names || []) if (x.suggested && !S.repl[x.kind + "|" + x.from]) S.repl[x.kind + "|" + x.from] = x.suggested; S.pre = S.compare = S.out = null; render(); },
   thmPick: async (a) => { S.rules = { ...S.rules, controlChoices: { ...S.rules.controlChoices, ThemeColor: a.dataset.c } }; try { S.rules = await api("PUT", "/api/rules", S.rules) || S.rules; } catch { } render(); },
   impClose: () => { S.histSel = null; S.imp = null; render(); },
   hSort: (a) => { const k = a.dataset.k, cur = S.hSort || { k: "made", d: -1 }; S.hSort = { k, d: cur.k === k ? -cur.d : (k === "made" ? -1 : 1) }; render(); },
@@ -5744,6 +5875,14 @@ const ACT = {
     if (!S.siteUrl && S.cards.siteUrl) S.siteUrl = S.cards.siteUrl;
     if (!S.listName && S.cards.listName) S.listName = S.cards.listName;
     S.pick = new Set(r.items.filter(i => i.kind !== "unknown").map(i => i.id)); S.pre = S.compare = S.out = null;
+    // (fix215) A form named only by a list ID not on the site: its list suggested from the site's lists by name (checked on Find and pick).
+    S.itemLists = { ...(S.itemLists || {}) }; S.suggested = {};
+    const norm = (x) => (x || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    for (const i of r.items.filter(i => i.needsList && !S.itemLists[i.key])) {
+      const nm = norm(i.name), lists = S.siteLists || [];
+      const best = lists.find(l => norm(l) === nm) || lists.filter(l => norm(l).length > 3 && (nm.includes(norm(l)) || norm(l).includes(nm))).sort((a, b) => norm(b).length - norm(a).length)[0];
+      if (best) { S.itemLists[i.key] = best; S.suggested[i.key] = true; }
+    }
     if (!r.items.length) { render(); showErr(new Error("No Nintex form or workflow was found in these files. Export them from Nintex (Export, or Save as snippet) and try again.")); return; }
     if (!S.solution) {
       const first = (r.items[0]?.name || "NintexConversion").replace(/[^A-Za-z0-9]/g, "");
@@ -5796,7 +5935,7 @@ const ACT = {
     const r = await api("POST", "/api/save-text", { folder: S.out.folder, name: "test-results.md", content: md });
     const d = document.createElement("div"); d.className = "msg ok"; d.textContent = "Saved: " + r.path; $("main").prepend(d); window.scrollTo(0, 0);
   },
-  newRun: () => { Object.assign(S, { siteUrl: "", listName: "", siteLists: null, listsMsg: "", include: "all", flowsOn: false, ip: null, histSel: null, sols: null, files: [], analysis: null, cards: null, pick: new Set(), pre: null, compare: null, out: null, tests: {}, imp: null, solution: null, signoff: { owner: "", comment: "", checks: [], accepted: {} } }); go("connect"); },
+  newRun: () => { Object.assign(S, { siteUrl: "", listName: "", siteLists: null, listsMsg: "", itemLists: {}, repl: {}, emailDomain: "", namesQ: "", namesKind: null, include: "all", flowsOn: false, ip: null, histSel: null, sols: null, files: [], analysis: null, cards: null, pick: new Set(), pre: null, compare: null, out: null, tests: {}, imp: null, solution: null, signoff: { owner: "", comment: "", checks: [], accepted: {} } }); go("connect"); },
 };
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.histSel && S.page === "home" && !$("dlg").open) { S.histSel = null; S.imp = null; render(); } });
@@ -12416,6 +12555,8 @@ public sealed partial class FlowBuilder
         var name = start switch
         {
             FlowStart.Created => list?.IsLibrary == true ? "When a file is created (properties only)" : "When an item is created",
+            // (fix215g) Changed only: named for what it does (its condition leaves out new items), as the Python converter names it.
+            FlowStart.Changed => list?.IsLibrary == true ? "When a file is modified (properties only)" : "When an item is modified",
             _ => list?.IsLibrary == true ? "When a file is created or modified (properties only)" : "When an item is created or modified",
         };
         return new(FlowNames.Clean(name), trig);
@@ -34886,6 +35027,17 @@ public sealed class NacWorkflowReader
         var ev = events.FirstOrDefault() as JsonObject;
         var eventType = (Str(root["eventType"]) ?? Str(ev?["eventType"]) ?? Str(ev?["type"]) ?? "manual").ToLowerInvariant();
         var text = (eventType + " " + (ev?.ToJsonString() ?? "")).ToLowerInvariant();
+        // (fix215g, as the Python converter reads real exports) The event's own names: "XtensionEvent;Created",
+        // "SharePoint - Update list item", "nintex:externalstart". A form start is told by these, not by any word in the
+        // event's JSON ("formatValues" made a SharePoint or manual start a form start).
+        var option = (Str(ev?["eventTypeOption"]) ?? "").ToLowerInvariant();
+        var display = (Str(ev?["eventTypeDisplayName"]) ?? "").ToLowerInvariant();
+        var sig = $"{eventType} {Str(ev?["eventType"])?.ToLowerInvariant()} {option} {display}";
+        var suffix = option.Contains(';') ? option[(option.LastIndexOf(';') + 1)..].Trim() : "";
+        // NAC's usual shape keeps the SharePoint event's settings in a configuration list.
+        var cfgList = ev?["configuration"] as JsonArray;
+        var cfgText = cfgList?.ToJsonString().ToLowerInvariant() ?? "";
+        var xtension = sig.Contains("xtension") || Regex.IsMatch(eventType, "^(listitem|list item|item|spitem)$");
 
         // The SharePoint event's site and list: in the connector's input (xtensionEventConfiguration) or the older shape.
         string? site = null, list = null, op = null;
@@ -34907,6 +35059,18 @@ public sealed class NacWorkflowReader
             }
             site ??= Str(ev["eventData"]?["siteUrl"]);
             list ??= Str(ev["eventData"]?["listName"]);
+            // The configuration list: [{"name": "siteUrl", "value": …}, …] or settings named "….siteUrl".
+            foreach (var c in cfgList ?? new JsonArray())
+            {
+                if (c is not JsonObject co) continue;
+                var cn = (Str(co["name"]) ?? Str(co["key"]) ?? Str(co["id"]) ?? "").ToLowerInvariant();
+                var cv = co["value"] ?? co["literal"];
+                string? Lit() => cv is JsonObject lo && lo["literal"] is { } l ? Literal(l) : cv is JsonObject vo && vo["primitiveValue"] is not null ? (Value(vo) as WfText)?.Text : Literal(cv);
+                if (cn.Contains('.')) op ??= cn.Split('.')[0];
+                if (cn.EndsWith("siteurl") || cn is "site" or "sitecollection") site ??= Lit();
+                else if (cn.EndsWith("listname") || cn is "list" or "listtitle" or "library" or "libraryname") list ??= Lit();
+                else if (cn is "event" or "eventtype" or "operation" or "trigger") op ??= Lit()?.ToLowerInvariant().Replace(" ", "");
+            }
         }
 
         bool Has(params string[] words) => words.Any(w => text.Contains(w, StringComparison.Ordinal) || (op ?? "").Contains(w, StringComparison.Ordinal));
@@ -34918,21 +35082,58 @@ public sealed class NacWorkflowReader
             wf.Notes.Add("It ran on a schedule in Nintex: the flow runs on the same schedule (check the start date and time zone in the flow's Recurrence).");
             return;
         }
-        if (site is not null && list is not null || Has("itemadded", "itemcreated", "itemupdated", "itemmodified", "itemdeleted", "fileadded", "filecreated", "fileupdated", "filemodified", "filedeleted"))
+        // (fix215g) What the event's own names say happens: its option's suffix ("XtensionEvent;Updated"), its display
+        // name ("SharePoint - New list item"), then its configuration list; null when they don't say.
+        string? Said()
+        {
+            var bySuffix = suffix switch
+            {
+                "created" or "new" or "added" or "filecreated" or "fileadded" => "created",
+                "updated" or "modified" or "changed" or "fileupdated" or "filemodified" => "modified",
+                "deleted" or "removed" or "filedeleted" => "deleted",
+                "neworupdate" or "newandupdate" or "createorupdate" or "addedorupdated" => "both",
+                _ => null,
+            };
+            if (bySuffix is not null) return bySuffix;
+            if (Regex.IsMatch(display, "new or update|created or modified|neworupdate|create or update|added or updated")) return "both";
+            if (Regex.IsMatch(display, "delet|remov")) return "deleted";
+            if (Regex.IsMatch(display, "updat|modif|chang")) return "modified";
+            if (Regex.IsMatch(display, @"\bnew\b|creat|add")) return "created";
+            if (cfgText.Length > 0)
+            {
+                if (Regex.IsMatch(cfgText, "itemaddedorupdated|item_added_or_updated|neworupdate|createorupdate|item_created_or_modified|getonnewandupdated")) return "both";
+                if (Regex.IsMatch(cfgText, "itemadded|item_added|itemcreated|item_created|whennewitem|getonnew")) return "created";
+                if (Regex.IsMatch(cfgText, "itemupdated|item_updated|itemmodified|item_modified|getonupdated|whenitemupdated")) return "modified";
+                if (Regex.IsMatch(cfgText, "itemdeleted|item_deleted|getondeleted")) return "deleted";
+            }
+            return null;
+        }
+        var said = Said();
+        var fileStart = Has("fileadded", "filecreated", "fileupdated", "filemodified", "filedeleted") || suffix.StartsWith("file") || Regex.IsMatch(display, @"\bfile|document");
+        if (site is not null && list is not null || said is not null && (xtension || display.Contains("sharepoint") || display.Contains("item") || fileStart)
+            || Has("itemadded", "itemcreated", "itemupdated", "itemmodified", "itemdeleted", "fileadded", "filecreated", "fileupdated", "filemodified", "filedeleted")
+            || xtension && !Has("schedule", "salesforce", "dynamics", "servicenow", "dropbox", "docusign", "gmail", "box.com", "zendesk"))
         {
             sharePointStart = true;
             wf.SiteUrl = site is null ? null : Moved(site);
             wf.List = list ?? "List";
             // (fix195: "created or modified" first: "itemcreatedormodified" contains "itemcreated", so it started only on new items.)
-            if (Has("deleted")) wf.StartAs = FlowStart.Deleted;
+            if (said == "deleted" || said is null && Has("deleted")) wf.StartAs = FlowStart.Deleted;
+            else if (said == "both") { wf.OnCreate = true; wf.OnChange = true; }
+            else if (said == "modified") { wf.OnCreate = false; wf.OnChange = true; }
+            else if (said == "created") wf.OnCreate = true;
+            else if (Has("itemaddedorupdated", "addedorupdated", "createdormodified")) { wf.OnCreate = true; wf.OnChange = true; }
             else if (Has("itemupdated", "itemmodified", "fileupdated", "filemodified", "ormodified", "orupdated", "orchanged")) { wf.OnCreate = Has("added", "created"); wf.OnChange = true; }
             else if (Has("itemadded", "itemcreated", "fileadded", "filecreated")) wf.OnCreate = true;
+            // A SharePoint (xtension) start that doesn't say which event: when an item is created or modified, as the
+            // Python converter does (it fires for both).
+            else if (xtension) { wf.OnCreate = true; wf.OnChange = true; wf.Notes.Add("Its SharePoint start doesn't say which event started it: the flow starts when an item is created or modified. Check the trigger."); }
             else wf.OnCreate = true;
             if (site is null) wf.Notes.Add("Its start doesn't say which site the list is on: choose the site in the flow's trigger.");
             StartConditions(ev, input, frag);
             return;
         }
-        if (Has("form"))
+        if (Regex.IsMatch(sig, "form") || Regex.IsMatch(text, "form(?!at)"))
         {
             wf.StartAs = FlowStart.FromApp;
             wf.Notes.Add("It started when its Nintex form was submitted: the flow starts from the Power Apps app made from that form (Power Apps (V2) trigger), with the form's answers as its inputs.");
@@ -34947,6 +35148,9 @@ public sealed class NacWorkflowReader
             wf.StartAs = FlowStart.Child;
             return;
         }
+        // (fix215g) Nintex's External start is how a workflow is started by hand (or by its API): a button, as the Python
+        // converter makes it; a webhook start is a request.
+        if (Has("externalstart", "external start") && !Has("webhook")) { wf.StartAs = FlowStart.Button; return; }
         if (Has("external", "webhook", "http"))
         {
             wf.StartAs = FlowStart.External;
@@ -35216,13 +35420,14 @@ public sealed class NacWorkflowReader
         // ---- variables and values
         if (Is("setvariable", "setavariable", "assignvariable", "setvariablevalue"))
         {
+            if (Assignments(a) is { Count: > 0 } sets) return sets.Count == 1 ? sets[0] : new WfGroup(a.Label, sets);
             var (target, value) = TargetAndValue(a, "Variable", "VariableName", "Output", "Target", "Name");
             return new WfSetVar(target, value ?? new WfText(""));
         }
         if (Is("buildstring", "createtextstring", "createstring", "compose"))
         {
             var target = OutVar(a, "Output", "Result", "Variable", "StoreResult");
-            var value = Param(a, "String", "Text", "Template", "Value", "Input", "inputs") ?? new WfText("");
+            var value = Parts(a, "String components", "StringComponents", "Components") ?? Param(a, "String", "Text", "Template", "Value", "Input", "inputs", "String components", "StringComponents") ?? new WfText("");
             return target is null ? new WfLog(value) { Note = "Nothing keeps its result in Nintex: the text is written to the run's history." } : new WfSetVar(target, value);
         }
         if (Is("calculate", "calculatevalue", "calculation", "math", "mathoperation"))
@@ -35262,7 +35467,7 @@ public sealed class NacWorkflowReader
         if (Is("formatdate", "dateandtime", "formatdatetime"))
         {
             var target = OutVar(a, "Output", "Result", "Variable") ?? throw new Unreadable("Nothing keeps its result.");
-            var date = Param(a, "Date", "Input", "Value", "DateTime") ?? new WfExpr("utcNow()");
+            var date = Param(a, "Date", "Input", "Value", "DateTime", "SourceDate") ?? new WfExpr("utcNow()");
             var (format, lost) = DateFormat(Text(a, "Format", "DateFormat", "Pattern") ?? "yyyy-MM-dd");
             return new WfSetVar(target, new WfFunc("formatDateTime", date, new WfText(format))) { Note = lost };
         }
@@ -35276,7 +35481,7 @@ public sealed class NacWorkflowReader
         if (Is("addtime", "addtimetodate", "dateadd", "adjustdate"))
         {
             var target = OutVar(a, "Output", "Result", "Variable") ?? throw new Unreadable("Nothing keeps its result.");
-            var date = Param(a, "Date", "BaseTime", "StartDate", "Input") ?? new WfExpr("utcNow()", WfType.DateTime);
+            var date = Param(a, "Date", "BaseTime", "StartDate", "Input", "SourceDate") ?? new WfExpr("utcNow()", WfType.DateTime);
             var parts = new List<WfStep>();
             var first = true;
             foreach (var (unit, names) in new[] { ("years", new[] { "Years" }), ("months", new[] { "Months" }), ("days", new[] { "Days" }), ("hours", new[] { "Hours" }), ("minutes", new[] { "Minutes" }), ("seconds", new[] { "Seconds" }) })
@@ -35328,7 +35533,27 @@ public sealed class NacWorkflowReader
                     pauses.Add(new WfPause(amount, unit));
             if (pauses.Count == 1) return pauses[0];
             if (pauses.Count > 1) return new WfGroup(a.Label, pauses);
-            return new WfPause(Param(a, "Duration", "Amount") ?? new WfNumber(1), (Text(a, "Unit") ?? "minutes").ToLowerInvariant());
+            // (fix215g) Real exports: "number" and "unit" (Minute, Hour, Day…), or the migrated Days/Hours/Minutes.
+            var src = a.Node["metaData"]?["migration"]?["sourceValues"] as JsonObject;
+            if (src is not null)
+                foreach (var (unit, key) in new[] { ("days", "Days"), ("hours", "Hours"), ("minutes", "Minutes") })
+                    if (Str(src[key]?["value"]) is { } sv && double.TryParse(sv, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) && n > 0)
+                        pauses.Add(new WfPause(new WfNumber(n), unit));
+            if (pauses.Count == 1) return pauses[0];
+            if (pauses.Count > 1) return new WfGroup(a.Label, pauses);
+            var unitText = (Text(a, "Unit", "TimeUnit", "Units") ?? "minutes").ToLowerInvariant();
+            unitText = unitText.StartsWith("sec") ? "seconds" : unitText.StartsWith("h") ? "hours" : unitText.StartsWith("d") ? "days" : unitText.StartsWith("w") ? "weeks" : unitText.StartsWith("mo") ? "months" : "minutes";
+            if (unitText is "weeks" or "months" or "seconds")
+            {
+                var amt = Param(a, "Duration", "Amount", "Number", "Count") ?? new WfNumber(1);
+                return unitText switch
+                {
+                    "weeks" => new WfPause(amt is WfNumber wn ? new WfNumber(wn.Value * 7) : new WfMath(amt, "*", new WfNumber(7)), "days"),
+                    "months" => new WfPause(amt is WfNumber mn ? new WfNumber(mn.Value * 30) : new WfMath(amt, "*", new WfNumber(30)), "days") { Note = "Power Automate's Delay has no months: it waits 30 days a month." },
+                    _ => new WfPause(new WfNumber(1), "minutes") { Note = "Power Automate's Delay is at least a minute here: seconds were rounded up." },
+                };
+            }
+            return new WfPause(Param(a, "Duration", "Amount", "Number", "Count") ?? new WfNumber(1), unitText);
         }
         if (Is("pauseuntildate", "waituntil", "pauseuntil"))
             return new WfPauseUntil(Param(a, "Date", "Until", "DateTime") ?? throw new Unreadable("The date it waits for couldn't be read."));
@@ -35345,7 +35570,8 @@ public sealed class NacWorkflowReader
         if (Is("httpwebservice", "callwebservice", "webrequest", "httprequest", "callawebservice", "httpsend"))
             return Http(a);
         if (Is("callsharepointwebservice"))
-            return Http(a, sharePoint: true);
+            // (fix215g) The connector's shape (its settings in the xtension input): SharePoint › Send an HTTP request to SharePoint.
+            return a.Params.ContainsKey("X_NTX_XTENSION_INPUT") || a.Params.ContainsKey("xtensionInput") ? Connector(a) : Http(a, sharePoint: true);
 
         // ---- connectors (SharePoint first)
         if (a.Class.StartsWith("xtension", StringComparison.OrdinalIgnoreCase) || a.Params.ContainsKey("X_NTX_XTENSION_INPUT") || k.StartsWith("listitem", StringComparison.Ordinal) || k.Contains("sharepoint"))
@@ -35447,7 +35673,7 @@ public sealed class NacWorkflowReader
 
     WfStep Switch(Act a)
     {
-        var on = Param(a, "Value", "Variable", "Input", "Switch", "Expression") ?? throw new Unreadable("The value it branches on couldn't be read.");
+        var on = Param(a, "Value", "Variable", "VariableToEvaluate", "Variable to evaluate", "Input", "Switch", "Expression") ?? throw new Unreadable("The value it branches on couldn't be read.");
         var list = new List<WfBranch>();
         WfBranch? other = null;
         foreach (var (name, steps) in Branches(a))
@@ -35498,13 +35724,13 @@ public sealed class NacWorkflowReader
 
     WfStep Child(Act a)
     {
-        var key = Text(a, "WorkflowId", "Workflow", "ComponentWorkflowId", "workflowId", "Id") ?? a.Label;
-        var name = Text(a, "WorkflowName", "Name", "ComponentWorkflow") ?? key;
+        var key = Text(a, "WorkflowId", "Workflow", "ComponentWorkflowId", "TargetWorkflowId", "WfId", "ChildWorkflow", "TargetWorkflow", "Id") ?? a.Label;
+        var name = Text(a, "WorkflowName", "WfName", "Name", "ComponentWorkflow", "ChildWorkflowName") ?? key;
         var given = new List<(string, WfValue)>();
         var outs = new List<(string, string)>();
         foreach (var (pn, pv) in a.Params)
         {
-            if (Regex.IsMatch(pn, "^(WorkflowId|Workflow|WorkflowName|ComponentWorkflowId|Id|Name|Wait|WaitForCompletion)$", RegexOptions.IgnoreCase)) continue;
+            if (Regex.IsMatch(pn, "^(WorkflowId|Workflow|WorkflowName|ComponentWorkflowId|TargetWorkflowId|TargetWorkflow|WfId|WfName|ChildWorkflow|ChildWorkflowName|Id|Name|Wait|WaitForCompletion)$", RegexOptions.IgnoreCase)) continue;
             if (pn.StartsWith("out_", StringComparison.OrdinalIgnoreCase) || pn.StartsWith("output", StringComparison.OrdinalIgnoreCase))
             {
                 if (VarRef(pv) is { } ov) outs.Add((ov, pn));
@@ -35523,7 +35749,7 @@ public sealed class NacWorkflowReader
         var who = People(a, "Assignees", "Assignee", "AssignedTo", "Approvers", "To", "Participants", "Users") ;
         if (who.Count == 0) throw new Unreadable("It names no one to assign the task to.");
         var title = Param(a, "TaskName", "Name", "Subject", "Title", "TaskSubject") ?? new WfText(a.Label);
-        var details = Param(a, "Description", "Message", "Body", "Details", "Instructions") ?? new WfText("");
+        var details = Param(a, "Description", "TaskDescription", "Message", "MessageBody", "Body", "Details", "Instructions") ?? new WfText("");
         var notes = new List<string>();
         // A due date, or a time from the start ("P5D"): (fix195) a duration given to formatDateTime failed the run.
         var due = Param(a, "DueDate", "Due");
@@ -35538,7 +35764,7 @@ public sealed class NacWorkflowReader
         static bool IsExpiry(string n) => Regex.IsMatch(n.Trim(), "^(expired?|expiry|expiration|timeout|timed ?out|overdue|escalated|escalation)$", RegexOptions.IgnoreCase);
         static bool IsError(string n) => Regex.IsMatch(n.Trim(), "^(error|errored|failed|failure)$", RegexOptions.IgnoreCase);
         var names = branches.Select(b => b.Name).Where(n => !IsExpiry(n) && !IsError(n)).ToList();
-        if (names.Count == 0) names = TextList(a, "Outcomes", "OutcomeNames").ToList();
+        if (names.Count == 0) names = TextList(a, "Outcomes", "OutcomeNames", "ValidOutcomes").ToList();
         if (names.Count == 0) names = new() { "Approve", "Reject" };
         var completion = (Text(a, "CompletionCriteria", "Completion", "TaskCompletion", "AssignmentBehavior") ?? "first").ToLowerInvariant();
         var all = completion.Contains("all") || completion.Contains("everyone");
@@ -35681,13 +35907,39 @@ public sealed class NacWorkflowReader
             switch (Value(node))
             {
                 case WfText t:
-                    foreach (var p in t.Text.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) list.Add(new WfText(p));
+                    foreach (var p in PersonTexts(t.Text)) list.Add(new WfText(p));
+                    break;
+                case WfConcat c when c.Parts.Any(x => x is WfText xt && xt.Text.Contains("\"source\"")):
+                    // (fix215g) A person picked from the directory, in text with other people: its address, or ID.
+                    foreach (var part in c.Parts)
+                        if (part is WfText pt) foreach (var p in PersonTexts(pt.Text)) list.Add(new WfText(p));
+                        else list.Add(part);
                     break;
                 case { } v: list.Add(v); break;
             }
             if (list.Count > 0) break;
         }
         return list;
+    }
+
+    /// <summary>
+    /// (fix215g) People written as text: split on ; and , — except a person picked from the directory, which real exports
+    /// write as JSON, {"value": "&lt;address or ID&gt;", "source": "azure-active-directory"} (the Python converter reads it so):
+    /// its address, or its ID.
+    /// </summary>
+    static IEnumerable<string> PersonTexts(string text)
+    {
+        var blobs = Regex.Matches(text, @"\{[^{}]*""(?:value|email|mail|userPrincipalName|id)""\s*:\s*""[^""]*""[^{}]*\}");
+        var rest = text;
+        foreach (Match m in blobs)
+        {
+            rest = rest.Replace(m.Value, ";");
+            var o = (JsonObject?)null;
+            try { o = NxJson.Parse(m.Value) as JsonObject; } catch (JsonException) { }
+            var v = Str(o?["email"]) ?? Str(o?["mail"]) ?? Str(o?["userPrincipalName"]) ?? Str(o?["value"]) ?? Str(o?["id"]);
+            if (!string.IsNullOrWhiteSpace(v)) yield return v.Trim();
+        }
+        foreach (var p in rest.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) yield return p;
     }
 
     // ======================================================================= strings, collections, http
@@ -35807,14 +36059,14 @@ public sealed class NacWorkflowReader
     WfStep Http(Act a, bool sharePoint = false)
     {
         var url = Param(a, "URL", "Url", "Uri", "Address", "Endpoint", "ServiceUrl") ?? throw new Unreadable("The address it calls couldn't be read.");
-        var method = (Text(a, "Method", "HttpMethod", "Verb") ?? "GET").ToUpperInvariant();
+        var method = (Text(a, "Method", "HttpMethod", "Verb", "RequestType") ?? "GET").ToUpperInvariant();
         var headers = new List<(string, WfValue)>();
         if (Text(a, "Headers", "RequestHeaders") is { Length: > 0 } h)
             foreach (var line in h.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 if (line.IndexOf(':') is var i and > 0) headers.Add((line[..i].Trim(), new WfText(line[(i + 1)..].Trim())));
-        var body = Param(a, "Body", "Content", "RequestBody", "Payload");
+        var body = Param(a, "Body", "Content", "RequestBody", "RequestContent", "Payload");
         var resp = OutVar(a, "ResponseContent", "Response", "Result", "Output", "ResponseBody");
-        var status = OutVar(a, "StatusCode", "ResponseStatus", "Status");
+        var status = OutVar(a, "StatusCode", "ResponseStatus", "ResponseStatusCode", "Status");
         var heads = OutVar(a, "ResponseHeaders");
         return new WfHttp(method, url, headers, body, resp, status, heads);
     }
@@ -35888,6 +36140,53 @@ public sealed class NacWorkflowReader
                 }
                 return Email(a with { Params = byName });
             }
+            // (fix215g, actions the Python converter maps to connectors) People and SharePoint's own web service.
+            var outVars = a.Params.Where(p => !p.Key.Equals("X_NTX_XTENSION_INPUT", StringComparison.OrdinalIgnoreCase) && !p.Key.Equals("xtensionInput", StringComparison.OrdinalIgnoreCase))
+                                  .Select(p => VarRef(p.Value)).Where(v => v is not null).Select(v => v!).ToList();
+            foreach (var ov in outVars) if (!varTypes.ContainsKey(ov) && !inputs.Contains(ov)) wf.Declare(ov, WfType.String);
+            WfValue Who() => Cfg("user", "userId", "userPrincipalName", "upn", "email", "mail", "id", "account", "person") ?? new WfExpr("triggerOutputs()?['headers/x-ms-user-email']");
+            if (a.Kind.Contains("getmanager") || a.Kind.Contains("manager"))
+                return new WfConnector("shared_office365users", "Manager_V2", new List<(string, WfValue)> { ("id", Who()) }, outVars.Select(v => (v, (string?)"mail")).ToList())
+                { Note = "Office 365 Users › Get manager (V2): it keeps the manager's e-mail address; the rest of their profile is in the same action's output." };
+            if (a.Kind.Contains("userprofile") || a.Kind.Contains("getuser") || a.Kind.Contains("queryuser"))
+            {
+                var prop = (CfgText("property", "properties", "propertyName", "field") ?? "").Replace("SPS-", "").ToLowerInvariant();
+                var path = prop switch
+                {
+                    "workemail" or "email" or "mail" => "mail", "department" => "department", "title" or "jobtitle" => "jobTitle", "workphone" or "phone" => "businessPhones/0",
+                    "office" or "officelocation" => "officeLocation", "firstname" => "givenName", "lastname" => "surname", "mobilephone" or "cellphone" => "mobilePhone",
+                    "" => null, _ => "displayName",
+                };
+                return new WfConnector("shared_office365users", "UserProfile_V2", new List<(string, WfValue)> { ("id", Who()) }, outVars.Select(v => (v, path)).ToList())
+                { Note = path is null ? "Office 365 Users › Get user profile (V2): the whole profile is kept (as JSON text); pick its properties (mail, department, jobTitle…) where it's used." : $"Office 365 Users › Get user profile (V2): it keeps {path}." };
+            }
+            var hSite = CfgText("query.siteUrl", "siteUrl", "site", "SiteAddress") ?? wf.SiteUrl;
+            var spHeaders = new WfExpr("json('{\"Accept\":\"application/json;odata=nometadata\",\"Content-Type\":\"application/json;odata=nometadata\"}')", WfType.Object);
+            if (a.Kind.Contains("groupmembers") || a.Kind.Contains("getgroup") || a.Kind.Contains("sharepointgroup"))
+            {
+                if (hSite is null) throw new Unreadable("The site whose group it reads couldn't be read.");
+                var group = Cfg("groupName", "group", "groupTitle", "name") ?? throw new Unreadable("The group it reads couldn't be read.");
+                var uri = new WfConcat(new WfValue[] { new WfText("_api/web/sitegroups/getbyname('"), group, new WfText("')/users") });
+                return new WfConnector("shared_sharepointonline", "HttpRequest", new List<(string, WfValue)> { ("dataset", new WfSiteRef(Moved(hSite))), ("parameters/method", new WfText("GET")), ("parameters/uri", uri), ("parameters/headers", spHeaders) },
+                    outVars.Select(v => (v, varTypes.GetValueOrDefault(v) == WfType.Collection ? (string?)"value" : null)).ToList())
+                { Note = "SharePoint › Send an HTTP request to SharePoint (the group's users): each member's Email, Title and LoginName are in body/value." };
+            }
+            if (a.Kind.Contains("webservice") || a.Kind.Contains("httprequest") || a.Kind.Contains("restapi"))
+            {
+                if (hSite is null) throw new Unreadable("The site it calls couldn't be read.");
+                var uri = Cfg("url", "uri", "requestUrl", "endpoint", "address", "serviceUrl") ?? throw new Unreadable("The address it calls couldn't be read.");
+                // An address on the site itself: relative to it, as the connector takes it.
+                if (uri is WfText ut && Uri.TryCreate(ut.Text, UriKind.Absolute, out var abs))
+                {
+                    var siteAbs = hSite.TrimEnd('/');
+                    uri = new WfText(ut.Text.StartsWith(siteAbs + "/", StringComparison.OrdinalIgnoreCase) ? ut.Text[(siteAbs.Length + 1)..] : abs.PathAndQuery.TrimStart('/'));
+                }
+                var method = (CfgText("method", "httpMethod", "requestType", "verb") ?? "GET").ToUpperInvariant();
+                var ps2 = new List<(string, WfValue)> { ("dataset", new WfSiteRef(Moved(hSite))), ("parameters/method", new WfText(method)), ("parameters/uri", uri), ("parameters/headers", spHeaders) };
+                if (Cfg("body", "content", "requestContent", "requestBody", "payload") is { } rb and not WfText { Text: "" }) ps2.Add(("parameters/body", rb));
+                return new WfConnector("shared_sharepointonline", "HttpRequest", ps2, outVars.Select(v => (v, (string?)null)).ToList())
+                { Note = "SharePoint › Send an HTTP request to SharePoint, on the same site; its answer is in the action's body (odata=nometadata: no d/results wrapper)." };
+            }
             throw new Unreadable($"The connector action “{a.Class}”: the tool converts Nintex's SharePoint actions; add this one by hand with the matching Power Automate connector.");
         }
         var site = CfgText("query.siteUrl", "siteUrl", "site", "SiteAddress") ?? wf.SiteUrl
@@ -35902,6 +36201,21 @@ public sealed class NacWorkflowReader
         {
             var fields = cfg.FirstOrDefault(c => c.Key.EndsWith("fields", StringComparison.OrdinalIgnoreCase) || c.Key.EndsWith("itemData", StringComparison.OrdinalIgnoreCase)).Value;
             var bag = fields?["value"] as JsonObject ?? fields as JsonObject;
+            // (fix215g, the shapes the Python converter reads) The columns as JSON text, one setting per column
+            // ("ListItemUpdateV3.body.fields.Status"), or columnUpdates.
+            if (bag is null && (fields?["literal"] ?? fields) is JsonValue fj && fj.TryGetValue<string>(out var fjs) && fjs.TrimStart().StartsWith('{'))
+                try { bag = NxJson.Parse(fjs) as JsonObject; } catch (JsonException) { }
+            if (bag is null || bag.Count == 0)
+            {
+                var one = new JsonObject();
+                foreach (var (key, v) in cfg)
+                    if (Regex.Match(key, @"(?:^|\.)fields\.(.+)$", RegexOptions.IgnoreCase) is { Success: true } fm) one[fm.Groups[1].Value] = v?.DeepClone();
+                if (one.Count == 0 && cfg.FirstOrDefault(c => c.Key.EndsWith("columnUpdates", StringComparison.OrdinalIgnoreCase) || c.Key.EndsWith("itemProperties", StringComparison.OrdinalIgnoreCase)).Value is JsonObject cu)
+                    foreach (var (col, v) in cu) one[col] = v?.DeepClone();
+                if (one.Count == 0 && a.Node["configuration"]?["columnUpdates"] is JsonObject cu2)
+                    foreach (var (col, v) in cu2) one[col] = v?.DeepClone();
+                if (one.Count > 0) bag = one;
+            }
             if (bag is null || bag.Count == 0) throw new Unreadable("The columns it sets couldn't be read.");
             foreach (var (col, v) in bag)
             {
@@ -36298,8 +36612,33 @@ public sealed class NacWorkflowReader
         return null;
     }
 
+    /// <summary>(fix215g) Create a text string's "String components": a list of parts, each text ({"literal"}) or a variable, joined.</summary>
+    WfValue? Parts(Act a, params string[] names)
+    {
+        foreach (var n in names)
+        {
+            if (!a.Params.TryGetValue(n, out var node) || node is null) continue;
+            var arr = node as JsonArray ?? node["value"] as JsonArray ?? node["primitiveValue"]?["valueType"]?["data"]?["value"] as JsonArray;
+            if (arr is null) continue;
+            var parts = new List<WfValue>();
+            foreach (var p in arr)
+            {
+                if (p is null) continue;
+                var v = p is JsonObject po && po["literal"] is JsonValue lv ? (lv.TryGetValue<string>(out var ls) ? Placeholders(ls, po["formatValues"] as JsonArray) : Scalar(lv)) : SdkValue(p, null) ?? Value(p);
+                if (v is not null) parts.Add(v);
+            }
+            if (parts.Count == 0) return new WfText("");
+            if (parts.All(x => x is WfText)) return new WfText(string.Concat(parts.Cast<WfText>().Select(t => t.Text)));
+            return parts.Count == 1 ? parts[0] : new WfConcat(parts);
+        }
+        return null;
+    }
+
     string? OutVar(Act a, params string[] names)
     {
+        // (fix215g) The names real exports give an action's result (as the Python converter reads them), after the action's own.
+        if (names.Any(n => n.Equals("Output", StringComparison.OrdinalIgnoreCase) || n.Equals("Result", StringComparison.OrdinalIgnoreCase)))
+            names = names.Concat(new[] { "ResultVariable", "StoreResult", "Result", "Output", "DateOutput", "IsoDateOutput", "OutputVariable", "StoreOutputIn" }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         foreach (var n in names)
             if (a.Params.TryGetValue(n, out var node) && VarRef(node) is { } v)
             {
@@ -36311,6 +36650,36 @@ public sealed class NacWorkflowReader
             foreach (var n in names)
                 foreach (var (k, v) in outs)
                     if (k.Equals(n, StringComparison.OrdinalIgnoreCase) && Str(v) is { Length: > 0 } vn) { wf.Declare(vn, varTypes.GetValueOrDefault(vn)); return vn; }
+        return null;
+    }
+
+    /// <summary>
+    /// (fix215g, the shape real exports have, as the Python converter reads it) Set a variable value's assignments: one
+    /// setting whose text is a JSON list, [{"variable": {"variable": {"valueType": {"data": {"value": "c_x"}}}}, "value": {…}}, …];
+    /// each is a Set variable, in order (the Python converter kept only the first).
+    /// </summary>
+    List<WfStep>? Assignments(Act a)
+    {
+        foreach (var (_, pv) in a.Params)
+        {
+            var lit = pv?["primitiveValue"]?["valueType"]?["data"]?["value"] ?? pv;
+            JsonArray? list = lit as JsonArray;
+            if (list is null && lit is JsonValue jv && jv.TryGetValue<string>(out var s) && s.TrimStart().StartsWith('[') && s.Contains("variable", StringComparison.OrdinalIgnoreCase))
+                try { list = NxJson.Parse(s) as JsonArray; } catch (JsonException) { list = null; }
+            if (list is null || list.Count == 0 || list.Any(x => x is not JsonObject xo || xo["variable"] is null)) continue;
+            var steps = new List<WfStep>();
+            foreach (var item in list.OfType<JsonObject>())
+            {
+                var vnode = item["variable"];
+                var name = VarRef(vnode) ?? VarRef(vnode?["variable"] is { } inner ? new JsonObject { ["variable"] = inner.DeepClone() } : null)
+                           ?? Str(vnode?["name"]) ?? Str(vnode?["value"]);
+                if (string.IsNullOrEmpty(name)) continue;
+                if (!varTypes.ContainsKey(name) && !inputs.Contains(name)) wf.Declare(name, WfType.String);
+                var value = Value(item["value"]) ?? new WfText("");
+                steps.Add(new WfSetVar(name, value) { Source = steps.Count == 0 ? a.Label : "" });
+            }
+            if (steps.Count > 0) return steps;
+        }
         return null;
     }
 
@@ -38515,6 +38884,57 @@ public static class NacFormReader
     /// The form's theme (Nintex's Styles): its primary or button colour, its group headers' and its background, wherever the
     /// export keeps them (theme, styles, formStyles, settings › theme), as Power Fx RGBA (fix174).
     /// </summary>
+    /// <summary>
+    /// (fix215) The form's Custom CSS (its class rules) and each text's own look: a background, colour, size, bold or border set on
+    /// a label, or by a class the CSS styles, drawn round its text as Nintex shows it (a coloured band, large centred words).
+    /// </summary>
+    static void LabelLooks(JsonNode root, NxForm form)
+    {
+        string? css = null;
+        void Find(JsonNode? n, int depth)
+        {
+            if (css is not null || n is not JsonObject o || depth > 3) return;
+            foreach (var (k, v) in o)
+            {
+                if (k.Equals("rows", StringComparison.OrdinalIgnoreCase) || k.Equals("controls", StringComparison.OrdinalIgnoreCase)) continue;
+                if (v is JsonValue && k.Contains("css", StringComparison.OrdinalIgnoreCase) && Str(v) is { } t && t.Contains('{') && t.Contains('}')) { css = t; return; }
+                Find(v, depth + 1);
+            }
+        }
+        Find(root, 0);
+        if (css is not null && form.CustomCss is null) form.CustomCss = css;
+        var rules = new Dictionary<string, List<(string, string)>>(StringComparer.OrdinalIgnoreCase);
+        if (css is not null)
+            foreach (Match m in Regex.Matches(Regex.Replace(css, @"/\*[\s\S]*?\*/", ""), @"([^{}]+)\{([^{}]*)\}"))
+            {
+                var decls = m.Groups[2].Value.Split(';').Select(d => d.Split(':', 2)).Where(d => d.Length == 2).Select(d => (d[0].Trim().ToLowerInvariant(), d[1].Replace("!important", "").Trim())).ToList();
+                foreach (var sel in m.Groups[1].Value.Split(','))
+                    foreach (Match cm in Regex.Matches(sel, @"\.([A-Za-z_][\w-]*)"))
+                        (rules.TryGetValue(cm.Groups[1].Value, out var l) ? l : rules[cm.Groups[1].Value] = new()).AddRange(decls);
+            }
+        static string Css(string rgba) => Regex.Match(rgba, @"RGBA\((\d+), (\d+), (\d+), ([\d.]+)\)") is { Success: true } c ? $"rgba({c.Groups[1].Value},{c.Groups[2].Value},{c.Groups[3].Value},{c.Groups[4].Value})" : rgba;
+        foreach (var c in form.Controls().Where(c => c.Kind == NxControlKind.Label))
+        {
+            string? align = null;
+            foreach (var cls in c.CssClasses)
+                if (rules.TryGetValue(cls, out var decls))
+                {
+                    Styles(decls.Select(d => (d.Item1, JsonValue.Create(d.Item2)!)), c.Style);
+                    if (decls.LastOrDefault(d => d.Item1 == "text-align").Item2 is { Length: > 0 } ta) align = ta.ToLowerInvariant();
+                }
+            var st = c.Style;
+            var parts = new List<string>();
+            if (st.TryGetValue("Fill", out var fill) && !Regex.IsMatch(fill, @"RGBA\(255, 255, 255, 1\)|, 0\)$")) parts.Add($"background-color:{Css(fill)};padding:10px 14px");
+            if (st.TryGetValue("Color", out var col)) parts.Add($"color:{Css(col)}");
+            if (st.TryGetValue("Size", out var size) && double.TryParse(size, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pt)) parts.Add($"font-size:{(pt / 0.75).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)}px");
+            if (st.ContainsKey("Bold")) parts.Add("font-weight:bold");
+            if (st.TryGetValue("BorderColor", out var bc)) parts.Add($"border:{(st.TryGetValue("BorderThickness", out var bt) ? bt : "1")}px solid {Css(bc)}");
+            if (st.TryGetValue("Radius", out var rad)) parts.Add($"border-radius:{rad}px");
+            if (align is "center" or "right" && !Regex.IsMatch(c.Html ?? "", @"text-align\s*:", RegexOptions.IgnoreCase)) parts.Add($"text-align:{align}");
+            if (parts.Count > 0) c.Html = $"<div style=\"{string.Join(";", parts)}\">{c.Html}</div>";
+        }
+    }
+
     static void Theme(JsonNode root, NxForm form)
     {
         var places = new[] { root["theme"], root["styles"], root["style"], root["formStyles"], root["formTheme"], root["settings"]?["theme"], root["settings"]?["styles"], root["pageSettings"]?["theme"] };
@@ -38676,6 +39096,7 @@ public static class NacFormReader
             var hidden = new NxControl { Id = Str(v["id"]) ?? "var_" + col, Name = name, Title = name, Kind = NxControlKind.Calculated, Column = col, Formula = Inline(fx), Visible = false, Span = 12 };
             form.Pages[^1].Rows.Add(new List<NxControl> { hidden });
         }
+        LabelLooks(root, form);
         // Bound to a SharePoint list: its controls fill the list's columns (SharePoint internal names), and the form names its list.
         // (The list named in more ways than one: by its title or name, under settings, sharePointList, list or dataSource, or
         // only by its ID; a list's form named none of these became a start form, controls not bound to anything, fix167.)
@@ -38695,6 +39116,12 @@ public static class NacFormReader
         if (form.List is null && form.ListId is null && Str(At(root, "list")) is { } plainId && IsId(plainId)) form.ListId = plainId.Trim('{', '}');
         form.SiteUrl = First(holders, "siteUrl", "SiteUrl", "webUrl", "WebUrl");
         // A list's form made in Nintex Forms for SharePoint (the SPFx app, built on Automation Cloud).
+        // (fix215) A list's form for one of its content types (a list of several, each with its own Nintex form): said, as Power
+        // Apps saves new items as the list's default content type and lists every item.
+        if (First(holders, "contentTypeName", "ContentTypeName", "contentType", "ContentType") is { } ctn && !ctn.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && ctn.Length < 120)
+            form.Notes.Add($"It's the form of the list's content type “{ctn}”. Power Apps' SharePoint connection doesn't set a content type: items made here are the list's default content type, and the list screen shows every item. If the list's content types matter, convert each one's form (each app over the same list), and set an item's content type with a flow (Update item › Content type Id) or filter the list screen by a column only that content type fills.");
+        else if (First(holders, "contentTypeId", "ContentTypeId", "ctype") is { } cti && cti.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && !cti.Equals("0x01", StringComparison.OrdinalIgnoreCase) && cti.Length > 6)
+            form.Notes.Add($"It's the form of one of the list's content types ({cti}). Power Apps' SharePoint connection doesn't set a content type: items made here are the list's default content type, and the list screen shows every item; set an item's content type with a flow (Update item › Content type Id) if it matters.");
         if (form.List is not null || form.ListId is not null) form.Made = "Nintex Forms for SharePoint (SPFx)";
         form.Workflow = Str(root["workflowId"]) ?? Str(root["settings"]?["WorkflowId"]);
         Rules(root, form, byId);
@@ -38761,7 +39188,7 @@ public static class NacFormReader
                 "number" => NxControlKind.Number,
                 "currency" => NxControlKind.Currency,
                 "datetime" or "date" => Bool(p["showDateOnly"]) || Bool(p["dateOnly"]) || (Str(p["format"]) ?? "") == "date" ? NxControlKind.Date : NxControlKind.DateTime,
-                "boolean" or "yes-no" => NxControlKind.YesNo,
+                "boolean" or "yes-no" or "yesno" or "toggle" or "switch" or "toggle-switch" => NxControlKind.YesNo,
                 "choice" or "choice-single" or "choice-multi" or "multichoice" => widget.Contains("multi") || Bool(p["allowMultiple"]) || (Str(p["viewType"]) ?? "") == "3" ? NxControlKind.MultiChoice : NxControlKind.Choice,
                 "people-picker" or "people" => NxControlKind.Person,
                 "managed-metadata" or "managedmetadata" or "taxonomy" or "term-picker" => NxControlKind.Choice,
@@ -38855,6 +39282,21 @@ public static class NacFormReader
             if (ctl.Kind == NxControlKind.YesNo)
                 foreach (var k in new[] { "displayType", "displayAs", "viewType", "style", "type", "appearance", "variant", "showAs" })
                     if (Str(p[k]) is { } yv && (yv.Contains("switch", StringComparison.OrdinalIgnoreCase) || yv.Contains("toggle", StringComparison.OrdinalIgnoreCase))) { ctl.Switch = true; break; }
+            // (fix215) Any setting that says switch or toggle (a key such as "showAsToggle": true, "yesNoStyle": "toggle", or the
+            // widget's own name): PSS's "Does this project have a Regulatory requirement?" is a switch in Nintex, a box here.
+            if (ctl.Kind == NxControlKind.YesNo && !ctl.Switch)
+            {
+                if (widget.Contains("switch", StringComparison.OrdinalIgnoreCase) || widget.Contains("toggle", StringComparison.OrdinalIgnoreCase)) ctl.Switch = true;
+                else foreach (var (k, v) in Flat(p))
+                {
+                    var lk = k.ToLowerInvariant();
+                    if (lk.Contains("rows") || lk.Contains("rule") || lk.Contains("text") && !lk.Contains("type")) continue;
+                    var sv = (Str(v) ?? "").Trim().ToLowerInvariant();
+                    if ((lk.Contains("switch") || lk.Contains("toggle")) && sv is "true" or "yes" or "1") { ctl.Switch = true; break; }
+                    if ((lk.Contains("display") || lk.Contains("style") || lk.Contains("type") || lk.Contains("mode") || lk.Contains("appearance") || lk.Contains("format") || lk.Contains("control") || lk.Contains("render"))
+                        && (sv is "switch" or "toggle" or "toggleswitch" or "toggle-switch" or "slider" || sv.EndsWith("switch") || sv.EndsWith("toggle"))) { ctl.Switch = true; break; }
+                }
+            }
             if (widget == "address") ctl.Notes.Add("An address: one multiple-lines box (street, city, postcode on their lines); split it into text inputs if the parts are kept apart.");
             if (widget == "barcode") ctl.Notes.Add("A barcode: a text input people can type into; add Power Apps' Barcode reader control beside it (its OnScan sets this box) for scanning on a phone.");
             if (widget is "managed-metadata" or "managedmetadata" or "taxonomy" or "term-picker")
@@ -38940,6 +39382,12 @@ public static class NacFormReader
                 }
                 case NxControlKind.Label:
                     ctl.Html = Pills(Str(p["text"]) ?? "");
+                    // (fix215) Its own look (background, text colour, size, bold, border), set on the control or by its CSS
+                    // class, applied after the form's CSS is read (Settlement Authority's yellow and blue bands came out plain).
+                    Styles(Flat(p).Where(x => !Regex.IsMatch(x.Key, @"(^|\.)(text|label|title|name|tooltip|helptext|description|html|value)$", RegexOptions.IgnoreCase) && !x.Key.Contains("rule", StringComparison.OrdinalIgnoreCase)), ctl.Style);
+                    foreach (var (ck, cval) in Flat(p))
+                        if (Regex.IsMatch(ck, @"(^|\.)(css|custom)?class(name)?(es)?$|cssclass", RegexOptions.IgnoreCase) && Str(cval) is { Length: > 0 } cls)
+                            ctl.CssClasses.AddRange(cls.Split(new[] { ' ', ',', ';' }, StringSplitOptions.RemoveEmptyEntries));
                     // (fix202) Aligned by the label's own setting, not in its text (Investigator Cases' "Created By:" on the right):
                     // its text in a block so aligned.
                     if (Flat(p).Where(x => Regex.IsMatch(x.Key, @"(^|\.)(text)?(align(ment)?|justify(content)?|horizontalalign(ment)?|textalign)$", RegexOptions.IgnoreCase))
@@ -41631,6 +42079,8 @@ public sealed class NxControl
     /// <summary>(fix215) A group Nintex draws without its box: its border turned off, or an untitled group of text and pictures
     /// only (Settlement Authority's introduction came out in a box Nintex doesn't show).</summary>
     public bool NoBorder { get; set; }
+    /// <summary>(fix215) The CSS classes Nintex gives it (its Custom CSS's rules are its look).</summary>
+    public List<string> CssClasses { get; set; } = new();
     /// <summary>A group's header as Nintex has it when it's more than a title (a bold first line and a sentence under it):
     /// shown as HTML, not run together on one line (fix191).</summary>
     public string? TitleHtml { get; set; }
@@ -44759,7 +45209,11 @@ public sealed partial class PowerAppsYaml
         cells.Add(new("lnItem", Label, Props: new() { ("Text", "\"\""), ("Fill", "RGBA(237, 235, 233, 1)"), ("X", "0"), ("Y", "Parent.TemplateHeight - 1"), ("Width", "Parent.TemplateWidth"), ("Height", "1") }));
         items.Add(new("galItems", Gallery, Variant: "Vertical", Props: new()
         {
-            ("Items", BrowseItems(cols, $"Filter(colBrowse, IsBlank(txtBrowseSearch.Text) || {search})")),
+            // (fix215) Over the list itself for SharePoint, not a collection of whole items: a gallery reads only the columns
+            // it shows (Power Apps' column selection), a collection read every column and a list of more than twelve person,
+            // lookup, managed-metadata and workflow-status columns was refused ("exceeds the lookup column threshold"). The
+            // search and sort stay in the app (not asked of SharePoint: fix193's refusals); the first rows up to the app's limit.
+            ("Items", BrowseItems(cols, form.Dataverse is null ? $"Filter(Sort({DataSource}, ID, SortOrder.Descending), IsBlank(txtBrowseSearch.Text) || {search})" : $"Filter(colBrowse, IsBlank(txtBrowseSearch.Text) || {search})")),
             ("TemplateSize", "52"), ("TemplatePadding", "0"), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 171"), ("Width", "rectBrowsePanel.Width - 64"), ("Height", "rectBrowsePanel.Height - 191"),
             ("TemplateFill", $"If(ThisItem.IsSelected, {tint}, RGBA(255, 255, 255, 1))"),
             ("OnSelect", ViewIt + go),
@@ -44773,7 +45227,7 @@ public sealed partial class PowerAppsYaml
         var read = form.Dataverse is null
             ? $"ShowColumns(Sort({DataSource}, ID, SortOrder.Descending), {string.Join(", ", new[] { "ID", "Title" }.Concat(browseFields).Distinct(StringComparer.OrdinalIgnoreCase))})"
             : $"Sort({DataSource}, ID, SortOrder.Descending)";
-        return (items, $"ClearCollect(colBrowse, {read})");
+        return (items, form.Dataverse is null ? $"Refresh({DataSource})" : $"ClearCollect(colBrowse, {read})");
     }
 
     /// <summary>The list's items in the order picked by a column's title (newest first until one is), fix192.</summary>
@@ -45269,7 +45723,7 @@ public sealed partial class PowerAppsYaml
         {
             ("Icon", "Icon.People"), ("X", $"{name}.X + {name}.Width - 34"), ("Y", $"{name}.Y + ({name}.Height - 22) / 2"), ("Width", "22"), ("Height", "22"),
             ("Color", "RGBA(96, 94, 92, 1)"), ("Visible", $"{name}.Visible"), ("Tooltip", "\"Find people\""), ("AccessibleLabel", "\"Find people\""),
-            ("OnSelect", $"SetFocus({name})"), ("DisplayMode", $"If({name}.DisplayMode = DisplayMode.Edit, DisplayMode.Edit, DisplayMode.Disabled)"),
+            // (fix215) No SetFocus: Power Apps can't put the cursor in a combo box ("The specified control cannot be focused").
         }));
     }
 
@@ -45506,7 +45960,7 @@ public sealed partial class PowerAppsYaml
     static string ButtonWidth(string? text) => Math.Max(150, (text ?? "").Length * 11 + 48).ToString(CultureInfo.InvariantCulture);
 
     /// <summary>A number's format with its decimal places: "0.00", or "0" with none (fix194: "0." showed "5.").</summary>
-    static string NumFormat(int decimals) => decimals <= 0 ? "0" : "0." + new string('0', decimals);
+    static string NumFormat(int decimals) => decimals <= 0 ? "#,##0" : "#,##0." + new string('0', decimals);   // (fix215: with Nintex's thousands separator, 1,664.00 not 1664.00)
 
     static int RadioHeight(int choices) => Math.Max(1, choices) * 42 + 20;
 
@@ -45550,6 +46004,11 @@ public sealed partial class PowerAppsYaml
             text = Regex.Replace(text, leaf, "\n", RegexOptions.IgnoreCase);
         }
         found.Add(("p", Regex.Replace(text, @"</?(h[1-6]|p|div|li|tr|dt|dd|table|tbody|thead)\b[^>]*>", "\n", RegexOptions.IgnoreCase)));
+        // (fix215) A text drawn in a band of its own (Nintex's label look: <div style="background…;padding…;font-size…">): its
+        // padding, and its size for every line in it.
+        var wrap = Regex.Match(html ?? "", @"^\s*<div style=""([^""]*)"">", RegexOptions.IgnoreCase);
+        var basePx = wrap.Success && Regex.Match(wrap.Groups[1].Value, @"font-size:\s*(\d+(?:\.\d+)?)px") is { Success: true } bpx ? double.Parse(bpx.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+        if (wrap.Success && wrap.Groups[1].Value.Contains("padding")) list.Add((20, 0, 0, 0));
         foreach (var (tag, inner) in found)
         {
             var first = true;
@@ -45565,6 +46024,18 @@ public sealed partial class PowerAppsYaml
                     "h4" or "h5" or "h6" => (16, 26, 10.0),
                     _ => (14, 24, 8.6),
                 };
+                // (fix215) Larger letters set by a style (Nintex's rich text: <span style="font-size: 24px">) take more room:
+                // PSS's "Investment Summary" under its heading was cut off.
+                var px = basePx;
+                foreach (Match fm in Regex.Matches(para, @"font-size\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|em|rem|%)?", RegexOptions.IgnoreCase))
+                {
+                    var v = double.Parse(fm.Groups[1].Value, CultureInfo.InvariantCulture);
+                    var u = fm.Groups[2].Value.ToLowerInvariant();
+                    px = Math.Max(px, u switch { "pt" => v * 4 / 3, "em" or "rem" => v * 16, "%" => v * 0.16, _ => v });
+                }
+                if (Regex.Match(para, @"<font[^>]*\bsize\s*=\s*[""']?(\d)", RegexOptions.IgnoreCase) is { Success: true } fs)
+                    px = Math.Max(px, fs.Groups[1].Value switch { "7" => 48, "6" => 32, "5" => 24, "4" => 18, _ => 16 });
+                if (px > 0 && px * 1.5 > line) { line = (int)Math.Ceiling(px * 1.5); cw = Math.Max(cw, px * 0.56); fix = Math.Max(fix, (int)(px * 0.6)); }
                 list.Add((first ? fix : 0, line, plain.Length, cw));
                 first = false;
             }
@@ -47207,7 +47678,7 @@ public sealed partial class PowerAppsYaml
         {
             case NxControlKind.Number:
             case NxControlKind.Currency:
-                y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("Format", "TextFormat.Number"), ("HintText", "\"Numbers only\""), ("OnChange", On("Value(Self.Text)")) });
+                y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("Format", "TextFormat.Number"), ("OnChange", On("Value(Self.Text)")) });
                 break;
             case NxControlKind.Date:
             case NxControlKind.DateTime:
@@ -47708,14 +48179,16 @@ public sealed partial class PowerAppsYaml
                 {
                     // Nintex's box with its sign beside it ($ before an amount, % after a rate), the amount to the right (fix178).
                     adorn[n] = (c.Prefix, c.Suffix);
-                    var np = new List<(string, string)> { ("Default", dflt), ("Format", "TextFormat.Number"), ("HintText", c.Prefix is not null ? "\"0.00\"" : "\"\""), ("Height", "40") };
-                    if (c.Prefix is not null) { np.Add(("Align", "Align.Right")); np[0] = ("Default", $"If(IsBlank({dflt}), \"\", Text(Value({dflt}), \"{NumFormat(Math.Clamp(c.Decimals ?? 2, 0, 8))}\"))"); }
-                    else if (c.Decimals is > 0 and var dp2) np[0] = ("Default", $"If(IsBlank({dflt}), \"\", Text(Value({dflt}), \"{NumFormat(Math.Min(dp2, 8))}\"))");
+                    // (fix215) Shown as Nintex shows it, 1,664.00 (a number box takes no separator: a text box, read back with Value).
+                    var np = new List<(string, string)> { ("Default", dflt), ("Format", "TextFormat.Number"), ("HintText", c.Prefix is not null ? "\"" + (c.Decimals is 0 ? "0" : NumFormat(Math.Clamp(c.Decimals ?? 2, 0, 8)).Replace("#,##", "")) + "\"" : "\"\""), ("Height", "40") };
+                    if (c.Prefix is not null) { np.Add(("Align", "Align.Right")); np[0] = ("Default", $"If(IsBlank({dflt}), \"\", Text(Value({dflt}), \"{NumFormat(Math.Clamp(c.Decimals ?? 2, 0, 8))}\"))"); np[1] = ("Format", "TextFormat.Text"); }
+                    else if (c.Decimals is > 0 and var dp2) { np[0] = ("Default", $"If(IsBlank({dflt}), \"\", Text(Value({dflt}), \"{NumFormat(Math.Min(dp2, 8))}\"))"); np[1] = ("Format", "TextFormat.Text"); }
                     return ("ClassicNumberEdit", new($"inp_{n}", TextInput, Props: np), $"Value(inp_{n}.Text)", 110);
                 }
                 // Shown with Nintex's decimal places (fix181).
                 var numDefault = c.Decimals is > 0 and var dp ? $"If(IsBlank({dflt}), \"\", Text(Value({dflt}), \"{NumFormat(Math.Min(dp, 8))}\"))" : dflt;
-                return ("ClassicNumberEdit", new($"inp_{n}", TextInput, Props: new() { ("Default", numDefault), ("Format", "TextFormat.Number"), ("HintText", c.Kind == NxControlKind.Currency ? "\"Amount (numbers only)\"" : "\"Numbers only\""), ("Height", "40") }), $"Value(inp_{n}.Text)", 110);
+                // (fix215) No "Numbers only" hint where Nintex shows an empty box; 1,664.00 with Nintex's separator.
+                return ("ClassicNumberEdit", new($"inp_{n}", TextInput, Props: new() { ("Default", numDefault), ("Format", c.Decimals is > 0 ? "TextFormat.Text" : "TextFormat.Number"), ("HintText", c.Kind == NxControlKind.Currency ? "\"0.00\"" : "\"\""), ("Height", "40") }), $"Value(inp_{n}.Text)", 110);
             case NxControlKind.MultiLine:
             {
                 // As many lines as Nintex shows (fix181; 6 when it doesn't say).
