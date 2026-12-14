@@ -3051,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215l";
+    public const string BuildTag = "fix215m";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -39327,6 +39327,12 @@ public static class NacFormReader
                 Span = Math.Clamp(span, 1, 12),
             };
             if (ctl.Title.Length == 0) ctl.Title = ctl.Name;
+            // (fix215m) Visible, required or read-only by a formula of its own ({"$ref": "formula", "raw": "ifElse(contains(
+            // [Form].[Milestone needed?], \"not needed\"), true, false)"}), not by a rule: the formula, as a rule's would be.
+            // Work Intake's LOB and Program were never shown on a new item: an object isn't "true", so they were hidden for good.
+            if (PropFormula(p["visible"]) is { } vf) { ctl.Visible = true; ctl.VisibleWhen = Join(ctl.VisibleWhen, Inline(vf), "&&"); }
+            if (PropFormula(p["required"]) is { } qf) { ctl.Required = false; ctl.RequiredWhen = Join(ctl.RequiredWhen, Inline(qf), "||"); }
+            if (PropFormula(p["readOnly"]) is { } rf) { ctl.ReadOnly = false; ctl.ReadOnlyWhen = Join(ctl.ReadOnlyWhen, Inline(rf), "||"); }
             ctl.Kind = widget switch
             {
                 "textbox" => (Str(p["validationType"]) ?? Str(p["format"]) ?? "") switch { "email" => NxControlKind.Email, "url" or "uri" => NxControlKind.Url, _ => NxControlKind.Text },
@@ -39692,6 +39698,10 @@ public static class NacFormReader
     static Dictionary<string, string> vars => varsField ??= new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>A formula with the form variables it names ([Form].[Var]) written out, as Nintex works them out (a few levels deep).</summary>
+    /// <summary>(fix215m) A control's setting given as a formula ({"$ref": "formula", "raw": …}): its Nintex formula, else null.</summary>
+    static string? PropFormula(JsonNode? n) => n is JsonObject o && (Str(o["raw"]) ?? Str(o["formula"]) ?? Str(o["expression"])) is { Length: > 0 } raw && raw.Trim() is var t
+        && !t.Equals("true", StringComparison.OrdinalIgnoreCase) ? t : null;
+
     static string Inline(string f)
     {
         for (var depth = 0; depth < 25 && vars.Count > 0; depth++)   // (fix184: chains of more than 5 variables stayed unexpanded)
@@ -39853,6 +39863,9 @@ public static class NacFormReader
                                 // The value it sets (a formula, or a plain value): the app's field shows it (its Default). In the
                                 // else: while the condition isn't true (fix184: an else's value was dropped).
                                 var raw = RuleValue(t["value"]) ?? RuleValue(t["setValue"]) ?? RuleValue(t["newValue"]) ?? RuleValue(t["formula"]) ?? RuleValue(t["expression"]);
+                                // (fix215m) A "set value" with no value clears the field (Work Intake: "Clear LOB/Program if
+                                // Milestone is needed"): an empty value.
+                                if (raw is null && t["value"] is null && t["setValue"] is null && t["formula"] is null) raw = "\"\"";
                                 if (raw is { Length: > 0 }) { ctl.ValueFormula = Inline(raw); ctl.ValueRule = name; ctl.ValueSets.Add((Unnot(c), ctl.ValueFormula)); fr.Targets++; fr.TargetId ??= ctl.Id; }
                                 else ctl.Notes.Add($"The rule “{name}” sets its value: that isn't converted; set its Default in Studio.");
                                 break;
@@ -48744,6 +48757,8 @@ public sealed partial class PowerAppsYaml
             var (when, value) = c.ValueSets[i];
             var cond = IsTrue(when) ? "true" : Translate(when, self: c) is { } tc ? Own(tc) : null;
             var v = Translate(value, self: c) is { } tv ? Wrap(Own(tv)) : null;
+            // (fix215m) Cleared (a "set value" with nothing): blank, not a choice of no text (Work Intake's LOB / Program).
+            if (v is not null && Regex.IsMatch(v, @"^\{Value: (Text\(""""\)|"""")\}$")) v = "Blank()";
             if (cond is null || v is null) return null;
             // An unconditional rule: what it sets is the value when no later rule's condition holds (earlier ones aren't reached).
             if (cond == "true") { otherwise = v; break; }
@@ -48954,7 +48969,7 @@ public sealed partial class PowerAppsYaml
         req = req == "true" || fromGroups == "true" ? "true" : AndOr(req, fromGroups, "||");
         if (req is null || rowOf.ContainsKey(c)) return req;
         var shown = Shown(c);
-        return shown is null ? req : shown == "false" ? null : req == "true" ? shown : $"And({shown}, {req})";
+        return shown is null ? req : shown == "false" ? null : req == "true" || req == shown ? shown : $"And({shown}, {req})";
     }
 
     string? OwnRequired(NxControl c)
