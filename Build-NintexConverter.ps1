@@ -1130,6 +1130,8 @@ public sealed class Rules
     /// <summary>Premium connectors allowed (HTTP calls outside SharePoint).</summary>
     public bool Premium { get; set; }
     public string TimeZone { get; set; } = "UTC";
+    /// <summary>(fix215j) Which defaults these rules were saved with (see Converter.Upgrade).</summary>
+    public int Version { get; set; }
 }
 
 /// <summary>The solution the converted items go into: an existing one (its unique name and publisher, a higher version) or a new one.</summary>
@@ -1330,6 +1332,20 @@ public sealed class Converter
                 {
                     got = fetch(site, listName);
                     if (got.Json is not null) lock (ColumnsCache) ColumnsCache[key] = (got.Json, got.Why, DateTime.UtcNow);   // (fix215: a failure not kept: signed in to SharePoint since, it's read)
+                }
+                // (fix215j) The list picked in Connect when the export's list isn't on that site (production's list title, a
+                // development list called something else): its columns, and the forms bound to it. Every card of those forms was
+                // left bound to nothing in the client's UAT, the export's list not found.
+                if (got.Json is null && target?.ListName is { Length: > 0 } picked && !picked.Equals(listName, StringComparison.OrdinalIgnoreCase))
+                {
+                    var alt = fetch(site, picked);
+                    if (alt.Json is not null)
+                    {
+                        foreach (var i in inv.Items.Where(i => i.Kind == NxKind.Form && listName.Equals(i.List, StringComparison.OrdinalIgnoreCase))) i.List = picked;
+                        inv.Notes.Add($"The list “{listName}” named in the export isn't on {site}: its forms are bound to the list picked in Connect, “{picked}”, and its columns.");
+                        if (!inv.ListColumns.ContainsKey(picked)) NxPackages.Add(inv, $"{picked} columns (read from SharePoint).json", alt.Json);
+                        continue;
+                    }
                 }
                 if (got.Json is { } json) NxPackages.Add(inv, $"{listName} columns (read from SharePoint).json", json);
                 else inv.Notes.Add($"The columns of the list “{listName}” couldn't be read from SharePoint ({got.Why}). Its forms are bound by the names and kinds in the export, which can differ from the list's (Studio then shows errors such as “Expected Record value” on the cards): sign in to SharePoint (Connect › Sign in to SharePoint) and convert again, or add the file Export-ListColumns.ps1 writes to the exports.");
@@ -1679,8 +1695,24 @@ public sealed class Converter
     public static Rules Defaults() => new()
     {
         ActionChoices = new(StringComparer.OrdinalIgnoreCase) { ["email"] = "outlook", ["log"] = "compose", ["status"] = "compose", ["errors"] = "none" },
-        ControlChoices = new(StringComparer.OrdinalIgnoreCase) { ["Choice"] = "auto", ["YesNo"] = "toggle", ["MultiLine"] = "text", ["Size"] = "nintex", ["SectionBorder"] = "on", ["ScreenSize"] = "fit", ["ReadMode"] = "lock", ["DropClose"] = "own", ["DropChoice"] = "boxes" },
+        ControlChoices = new(StringComparer.OrdinalIgnoreCase) { ["Choice"] = "auto", ["YesNo"] = "auto", ["MultiLine"] = "text", ["Size"] = "nintex", ["SectionBorder"] = "on", ["ScreenSize"] = "fit", ["ReadMode"] = "view", ["DropClose"] = "own", ["DropChoice"] = "combobox", ["FormVariables"] = "first" },
+        Version = RulesVersion,
     };
+
+    /// <summary>(fix215j) The rules' defaults changed with fix215j (View mode to read, a combo box for a multi-choice drop-down,
+    /// Yes/No as Nintex shows it): the engine's new defaults never reached the app, its saved and default rules sent the old ones
+    /// (ReadMode lock, DropChoice boxes) with every conversion, so the UAT findings came back unchanged.</summary>
+    public const int RulesVersion = 2;
+
+    /// <summary>Rules saved before <see cref="RulesVersion"/>: the changed defaults put in (the old ones were never a choice anyone made on purpose: they were what the page showed).</summary>
+    public static Rules Upgrade(Rules r)
+    {
+        if (r.Version >= RulesVersion) return r;
+        var d = Defaults();
+        foreach (var k in new[] { "ReadMode", "DropChoice", "YesNo", "FormVariables" }) r.ControlChoices[k] = d.ControlChoices[k];
+        r.Version = RulesVersion;
+        return r;
+    }
 }
 
 public sealed class BadRequest(string message) : Exception(message);
@@ -2868,7 +2900,7 @@ public static class Program
             return Results.Json(s.Settings);
         });
         app.MapGet("/api/rules", (Store s) => Results.Json(s.Rules));
-        app.MapPut("/api/rules", (Rules v, Store s) => { s.Rules = v; return Results.Json(s.Rules); });
+        app.MapPut("/api/rules", (Rules v, Store s) => { v.Version = Converter.RulesVersion; s.Rules = v; return Results.Json(s.Rules); });
         app.MapDelete("/api/rules", (Store s) => { s.Rules = Converter.Defaults(); return Results.Json(s.Rules); });
 
         // ------------------------------------------------------------------ conversion
@@ -3016,7 +3048,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215g";
+    public const string BuildTag = "fix215k";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -3121,7 +3153,13 @@ public sealed class Store
 
     public Rules Rules
     {
-        get => _rules ??= Load<Rules>("rules.json") ?? Converter.Defaults();
+        get
+        {
+            if (_rules is not null) return _rules;
+            var loaded = Load<Rules>("rules.json");
+            if (loaded is not null && loaded.Version < Converter.RulesVersion) { loaded = Converter.Upgrade(loaded); Save("rules.json", loaded); }
+            return _rules = loaded ?? Converter.Defaults();
+        }
         set { _rules = value; Save("rules.json", value); }
     }
 
@@ -4978,7 +5016,7 @@ a.lnk{color:var(--accent);cursor:pointer;text-decoration:none}a.lnk:hover{text-d
 .dd .ddb{position:absolute;right:1px;top:1px;bottom:1px;width:32px;border:0;border-left:1px solid var(--line);background:transparent;cursor:pointer;font-size:12px;color:var(--muted,#666)}
 .dd .ddp{position:absolute;left:0;right:0;top:calc(100% + 2px);background:var(--card,#fff);border:1px solid var(--line);border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.14);max-height:300px;overflow:auto;z-index:40;display:none}
 .dd.open .ddp{display:block}
-.dd .ddo{padding:7px 12px;cursor:pointer;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dd .ddo{padding:7px 12px;cursor:pointer;font-size:14px;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
 .dd .ddo:hover,.dd .ddo.on{background:rgba(15,108,189,.09)}
 .dd .ddn{padding:8px 12px;font-size:13px;color:var(--muted,#666)}
 </style>
@@ -5253,8 +5291,17 @@ function pView(m) {
   wireImport();
 }
 
+// (fix215h) The sites conversions went to, most recent first (kept in this app's own storage).
+function recentSites() { try { return JSON.parse(localStorage.getItem("nc.sites") || "[]"); } catch { return []; } }
+function rememberSite(u) {
+  u = (u || "").trim().replace(/\/+$/, "");
+  if (!/^https:\/\/[^\s]+$/i.test(u)) return;
+  const list = [u, ...recentSites().filter(x => x.toLowerCase() !== u.toLowerCase())].slice(0, 15);
+  try { localStorage.setItem("nc.sites", JSON.stringify(list)); } catch { }
+}
+
 // (fix215) A drop-down of a site's lists that also takes a typed name: the browser's own list (datalist) was hard to read.
-function listDrop(dd, items, set) {
+function listDrop(dd, items, set, empty) {
   if (!dd) return;
   const inp = dd.querySelector("input"), pane = dd.querySelector(".ddp"), btn = dd.querySelector(".ddb");
   let on = -1;
@@ -5262,7 +5309,7 @@ function listDrop(dd, items, set) {
     const q = all ? "" : inp.value.trim().toLowerCase(), list = items().filter(l => !q || l.toLowerCase().includes(q));
     on = -1;
     pane.innerHTML = list.length ? list.map(l => `<div class="ddo" title="${esc(l)}">${esc(l)}</div>`).join("")
-      : `<div class="ddn">${items().length ? "No list matches: the name you type is used as it is." : "No lists read yet: give the site, then Load the site's lists (or type the list's name)."}</div>`;
+      : `<div class="ddn">${empty ? empty(items().length > 0) : items().length ? "No list matches: the name you type is used as it is." : "No lists read yet: give the site, then Load the site's lists (or type the list's name)."}</div>`;
     pane.querySelectorAll(".ddo").forEach(o => o.onmousedown = (e) => { e.preventDefault(); inp.value = o.textContent; set(inp.value); dd.classList.remove("open"); inp.dispatchEvent(new Event("change")); });
   };
   inp.addEventListener("focus", () => { draw(true); dd.classList.add("open"); });
@@ -5291,7 +5338,7 @@ function pConnect(m) {
   </div>
   <div class="card"><h3 style="margin-top:0">Destination</h3>
     <p class="muted" style="margin-top:0">Where the converted apps and flows will read and save items. Every site address in the exports is pointed at this site.</p>
-    <label class="f">SharePoint site</label><input type="text" id="siteUrl" placeholder="https://yourtenant.sharepoint.com/sites/YourSite" value="${esc(S.siteUrl)}">
+    <label class="f">SharePoint site</label><div class="dd" id="siteDd"><input type="text" id="siteUrl" autocomplete="off" spellcheck="false" placeholder="https://yourtenant.sharepoint.com/sites/YourSite" value="${esc(S.siteUrl)}"><button type="button" class="ddb" tabindex="-1" title="Sites used before">▼</button><div class="ddp"></div></div>
     <p class="small muted" style="margin:4px 0 14px">Paste the site's address from the browser (up to the site name). Leave blank to keep the addresses in the exports.</p>
     <div class="grid">
       <div><label class="f">List <span class="muted small">(for forms whose export names no list or only its ID)</span></label><div class="dd" id="listDd"><input type="text" id="listName" autocomplete="off" placeholder="Give the site, then pick its list (or type its name)" value="${esc(S.listName)}"><button type="button" class="ddb" tabindex="-1" title="Show the site's lists">▼</button><div class="ddp"></div></div>
@@ -5328,6 +5375,9 @@ function pConnect(m) {
   };
   $("loadLists").onclick = loadLists;
   listDrop($("listDd"), () => S.siteLists || [], (v) => { S.listName = v; });
+  // (fix215h) Sites used before, each shown in full (the browser's own suggestions cut them off at …/sites/…).
+  listDrop($("siteDd"), () => recentSites(), (v) => { S.siteUrl = v; }, (any) => any ? "No site used before matches: the address you type is used as it is." : "Sites you convert to are remembered here.");
+  $("siteUrl").addEventListener("change", () => rememberSite($("siteUrl").value));
   $("spSignIn").onclick = async () => {
     keep();
     if (!S.siteUrl.trim()) { $("listsMsg").firstChild.textContent = "Give the site first. "; return; }
@@ -5460,7 +5510,8 @@ function pRules(m) {
   <h2>Conversion rules</h2><p class="lead">How Nintex controls and actions become Power Apps and Power Automate parts. Saved on this PC for every conversion.</p>
   <div class="card"><h3 style="margin-top:0">Forms → Power Apps: control mapping</h3>
     <div class="map"><span>Choice (one)</span>${sel("rChoice", C.Choice || "auto", [["auto", "Radio where few options, else Combo box"], ["radio", "Radio buttons"], ["dropdown", "Drop down"], ["combobox", "Combo box"]])}</div>
-    <div class="map"><span>Yes/No</span>${sel("rYesNo", C.YesNo || "toggle", [["toggle", "Toggle"], ["checkbox", "Check box"]])}</div>
+    <div class="map"><span>Yes/No</span>${sel("rYesNo", C.YesNo || "auto", [["auto", "As in Nintex (switch unless it says check box)"], ["toggle", "Toggle (switch)"], ["checkbox", "Check box"]])}</div>
+    <div class="map"><span>Form variables with the date</span>${sel("rFormVariables", C.FormVariables || "first", [["first", "Written when the item is made"], ["every", "Rewritten on every save (Nintex)"]])}</div>
     <div class="map"><span>Rich text and multiple lines</span>${sel("rMulti", C.MultiLine || "text", [["text", "Text input (multi-line)"], ["rich", "Rich text editor"]])}</div>
     <dl class="facts" style="margin-top:12px"><dt>Choice (several)</dt><dd>Combo box (several)</dd><dt>Person or group</dt><dd>Combo box over Office 365 Users</dd>
       <dt>Repeating section</dt><dd>Gallery with Add a row, saved as JSON</dd><dt>Calculated value</dt><dd>Label with a Power Fx formula</dd>
@@ -5471,8 +5522,8 @@ function pRules(m) {
     <div class="map"><span>Size</span>${sel("rSize", C.Size || "nintex", [["nintex", "As the Nintex form (Nintex's fonts and heights)"], ["standard", "Power Apps' standard sizes"]])}</div>
     <div class="map"><span>Section border</span>${sel("rSectionBorder", C.SectionBorder || "on", [["on", "A border round each section, as Nintex"], ["off", "No border (the section's title bar only)"]])}</div>
     <div class="map"><span>Screen size</span>${sel("rScreenSize", C.ScreenSize || "fit", [["fit", "Scale to fit (one tablet layout, 1366 × 768)"], ["responsive", "Responsive (fills the window; one field to a row on a phone)"]])}</div>
-    <div class="map"><span>Read mode</span>${sel("rReadMode", C.ReadMode || "lock", [["lock", "Edit mode, fields locked (section bars and attachments respond)"], ["view", "View mode (frmMain.Mode = View; chevrons and file names won't respond)"]])}</div>
-    <div class="map"><span>Choice - Multiple drop-downs</span>${sel("rDropChoice", C.DropChoice || "boxes", [["boxes", "A box of checkboxes, as Nintex shows it"], ["combobox", "Combo box (several picks), bound to its column"]])}</div>
+    <div class="map"><span>Read mode</span>${sel("rReadMode", C.ReadMode || "view", [["view", "View mode (frmMain.Mode = View)"], ["lock", "Edit mode, fields locked (section bars and attachments respond)"]])}</div>
+    <div class="map"><span>Choice - Multiple drop-downs</span>${sel("rDropChoice", C.DropChoice || "combobox", [["combobox", "Combo box (several picks), bound to its column"], ["boxes", "A box of checkboxes, as Nintex shows it"]])}</div>
     <div class="map"><span>Open checkbox lists close</span>${sel("rDropClose", C.DropClose || "own", [["own", "By their own box (no extra controls)"], ["outside", "On a click anywhere outside (a clear button on every card)"]])}</div>
     <div class="map"><span>Theme colour <span class="muted small">(buttons, page numbers, title bar)</span></span><span><input type="color" id="rThemeColor" value="${esc(C.ThemeColor || "#742774")}"> <label class="chk" style="display:inline-flex"><input type="checkbox" id="rThemeOn" ${C.ThemeColor ? "checked" : ""}><span>Use this colour</span></label></span></div>
     <div class="map"><span>Group header colour</span><span><input type="color" id="rHeaderColor" value="${esc(C.HeaderColor || "#edebe9")}"> <label class="chk" style="display:inline-flex"><input type="checkbox" id="rHeaderOn" ${C.HeaderColor ? "checked" : ""}><span>Use this colour</span></label></span></div>
@@ -5509,7 +5560,7 @@ function readRules() {
   S.rules = { ...S.rules, premium: $("rPremium").checked,
     maxFlowActions: Math.min(500, Math.max(60, parseInt(v("rMax")) || 500)), tolerance: Math.min(50, Math.max(0, parseInt(v("rTol")) || 0)), childSize: v("rChild"),
     actionChoices: { email: v("rEmail"), emailMailbox: mail, emailFrom: mail, log: v("rLog"), logList: v("rLogList"), status: v("rStatus"), statusColumn: v("rStatusCol"), errors: v("rErrors"), errorsTo: v("rErrorsTo") },
-    controlChoices: { Choice: v("rChoice"), YesNo: v("rYesNo"), MultiLine: v("rMulti"), Size: v("rSize"), SectionBorder: v("rSectionBorder"), ScreenSize: v("rScreenSize"), ReadMode: v("rReadMode"), DropClose: v("rDropClose"), DropChoice: v("rDropChoice"),
+    controlChoices: { Choice: v("rChoice"), YesNo: v("rYesNo"), FormVariables: v("rFormVariables"), MultiLine: v("rMulti"), Size: v("rSize"), SectionBorder: v("rSectionBorder"), ScreenSize: v("rScreenSize"), ReadMode: v("rReadMode"), DropClose: v("rDropClose"), DropChoice: v("rDropChoice"),
       ThemeColor: $("rThemeOn").checked ? v("rThemeColor") : "", HeaderColor: $("rHeaderOn").checked ? v("rHeaderColor") : "" } };
 }
 
@@ -5869,6 +5920,7 @@ const ACT = {
   rmFile: (a) => { S.files.splice(+a.dataset.i, 1); S.analysis = S.pre = S.compare = S.out = null; render(); },
   read: async () => {
     S.siteUrl = $("siteUrl").value; S.listName = $("listName").value; S.flowsOn = $("flowsOn").value === "true";
+    rememberSite(S.siteUrl);
     const b = base(false); delete b.pick;
     const r = await busy("Reading the exports…", () => api("POST", "/api/analyze", b));
     S.analysis = r; S.cards = JSON.parse(r.cardsJson || "{}");
@@ -9109,6 +9161,23 @@ public sealed partial class FlowBuilder
         return $"concat(uriScheme({site}), '://', uriHost({site}))";
     }
 
+    /// <summary>(fix215h) A value kept in a variable whether the step before it worked or not, as the variable's type.</summary>
+    void KeepTyped(string variable, string expr, string fallbackType, string label, FlowBlock b)
+    {
+        var ty = TypeOf(variable);
+        var name = VarName(variable);
+        var flowType = ty == WfType.String && !wf.Variables.Any(v => v.Name.Equals(variable, StringComparison.OrdinalIgnoreCase)) ? fallbackType : FlowType(ty);
+        Declare(name, flowType, flowType switch { "object" => new JsonObject(), "array" => new JsonArray(), "integer" or "float" => JsonValue.Create(0), "boolean" => JsonValue.Create(false), _ => JsonValue.Create("") });
+        var actual = vars.First(v => v.Name == name).Type;
+        var typed = actual switch
+        {
+            "integer" => SafeInt(expr), "float" => SafeFloat(expr), "boolean" => $"bool(coalesce({expr}, false))",
+            "string" => $"string({expr})", "array" => $"createArray({expr})", _ => Kept(variable, expr),
+        };
+        if (actual == "array" && expr.Contains("json('{}')", StringComparison.Ordinal)) typed = $"if(equals(string({expr}), '{{}}'), json('[]'), createArray({expr}))";
+        b.AddAlways(label, SetVar(name, JsonValue.Create(Ex.At(typed))));
+    }
+
     void SetTyped(string variable, string expr, FlowBlock b, WfStep? s)
     {
         var ty = TypeOf(variable);
@@ -9917,9 +9986,15 @@ public sealed partial class FlowBuilder
         // A failed call (4xx/5xx) goes on, as SharePoint 2013 workflows do: the status code tells.
         var after = new JsonObject();
         foreach (var (k, _) in (JsonObject)b.Actions[call]!["runAfter"]!) after[k] = Arr("Succeeded");
-        if (h.ResponseVar is { } r) { Declare(VarName(r), "object", new JsonObject()); b.AddAlways("Keep the response", SetVar(VarName(r), JsonValue.Create(Ex.At(Kept(r, $"coalesce({Ex.Body(call)}, json('{{}}'))"))))); }
-        if (h.StatusVar is { } st) { Declare(VarName(st), "string", JsonValue.Create("")); b.AddAlways("Keep the status code", SetVar(VarName(st), JsonValue.Create(Ex.At(StatusName($"{Ex.Outputs(call)}?['statusCode']"))))); }
-        if (h.HeadersVar is { } hv) { Declare(VarName(hv), "object", new JsonObject()); b.AddAlways("Keep the response headers", SetVar(VarName(hv), JsonValue.Create(Ex.At(Kept(hv, $"coalesce({Ex.Outputs(call)}?['headers'], json('{{}}'))"))))); }
+        // (fix215h) Each kept as its variable's type: a workflow's Text variable got the answer as an object, and its Integer
+        // variable the status as words ("OK"), which Power Automate refuses when the run sets it.
+        if (h.ResponseVar is { } r) KeepTyped(r, $"coalesce({Ex.Body(call)}, json('{{}}'))", "object", "Keep the response", b);
+        if (h.StatusVar is { } st)
+        {
+            if (TypeOf(st) is WfType.Integer or WfType.Number or WfType.ListItemId) KeepTyped(st, $"coalesce({Ex.Outputs(call)}?['statusCode'], 0)", "integer", "Keep the status code", b);
+            else { Declare(VarName(st), "string", JsonValue.Create("")); b.AddAlways("Keep the status code", SetVar(VarName(st), JsonValue.Create(Ex.At(StatusName($"{Ex.Outputs(call)}?['statusCode']"))))); }
+        }
+        if (h.HeadersVar is { } hv) KeepTyped(hv, $"coalesce({Ex.Outputs(call)}?['headers'], json('{{}}'))", "object", "Keep the response headers", b);
     }
 
     // ======================================================================= people's tasks
@@ -15427,8 +15502,10 @@ public static class WfSplitter
                 b = bb;
                 var run = b.Seq.Skip(b.Start).Take(b.Length).ToList();
                 // What the rest of the workflow reads (with the run gone): only those of the variables the run sets come back.
-                var rest = Replace(steps, b.Seq, b.Start, b.Length, new WfLog(new WfText("")));
-                var live = VariablesOf(rest).Read;
+                // (fix215h) What runs after the run reads (and all of a loop holding it): not what ran before it. Every
+                // variable read anywhere else came back from each part, one Set variable each in the flow running it, so a
+                // big workflow's main flow was mostly those (a 1,385-action workflow's main flow was over 500).
+                var live = ReadAfter(steps, b.Seq, b.Start, b.Length) ?? VariablesOf(Replace(steps, b.Seq, b.Start, b.Length, new WfLog(new WfText("")))).Read;
                 foreach (var o in def.Outputs) live.Add(o.Name);
                 if (InLoop(steps, b.Seq)) live.UnionWith(VariablesOf(run).Read);
                 (part, call) = Part(def, $"{key}#part{parts.Count + 1}", parts.Count + 1, run, live);
@@ -15609,6 +15686,34 @@ public static class WfSplitter
         return false;
     }
 
+    /// <summary>
+    /// (fix215h) The variables read by what runs after a run of steps: the steps after it in its sequence and in each one holding
+    /// it, the whole of a loop or stages holding it (they run again), a parallel path's other paths (at the same time), a
+    /// try's catch and finally; not a condition's other branches. Null when the run isn't found.
+    /// </summary>
+    static HashSet<string>? ReadAfter(IReadOnlyList<WfStep> seq, IReadOnlyList<WfStep> target, int start, int length)
+    {
+        static HashSet<string> Reads(IEnumerable<WfStep> steps) => VariablesOf(steps).Read;
+        if (ReferenceEquals(seq, target)) return Reads(seq.Skip(start + length));
+        for (var i = 0; i < seq.Count; i++)
+        {
+            var s = seq[i];
+            var inners = Sequences(s).ToList();
+            var at = inners.FindIndex(q => Contains(q, target));
+            if (at < 0) continue;
+            var r = ReadAfter(inners[at], target, start, length)!;
+            switch (s)
+            {
+                case WfLoopCount or WfLoopWhile or WfForEach or WfStages: r.UnionWith(Reads(new[] { s })); break;
+                case WfParallel: for (var j = 0; j < inners.Count; j++) if (j != at) r.UnionWith(Reads(inners[j])); break;
+                case WfTry: for (var j = at + 1; j < inners.Count; j++) r.UnionWith(Reads(inners[j])); break;
+            }
+            r.UnionWith(Reads(seq.Skip(i + 1)));
+            return r;
+        }
+        return null;
+    }
+
     static bool Contains(IReadOnlyList<WfStep> seq, IReadOnlyList<WfStep> target) =>
         ReferenceEquals(seq, target) || seq.Any(s => Sequences(s).Any(inner => Contains(inner, target)));
 
@@ -15639,10 +15744,15 @@ public static class WfSplitter
         inputs.Add((StartedByInput, def.StartedByParameter is not null
             ? new WfParam(def.StartedByParameter)
             : new WfExpr("coalesce(triggerOutputs()?['headers']?['x-ms-user-email'], '')")));
+        // (fix215h) Taken in: what its steps read, and what it gives back (a value set only on some paths keeps the one it had).
+        // A variable it only sets, and nobody reads after it, is its own: made empty, not handed in (it was handed in, stale,
+        // when an earlier part had set it without giving it back, as nothing read it).
+        var takes = uses.Where(v => read.Contains(v) || sets.Contains(v)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var v in uses)
         {
             var ty = declared[v];
             part.Variables.Add((v, ty));
+            if (!takes.Contains(v)) continue;
             part.Parameters.Add((v, Carried(ty), null, false));
             inputs.Add((v, new WfVar(v)));
             part.Steps.Add(new WfSetVar(v, ty is WfType.Collection or WfType.Object or WfType.Dictionary ? new WfFunc("json", new WfFunc("coalesce", new WfParam(v), new WfText(ty == WfType.Collection ? "[]" : "{}"))) : new WfParam(v)));
@@ -36368,7 +36478,13 @@ public sealed class NacWorkflowReader
         var opText = (Str(n["operator"]) ?? "Equal").Replace("Datetime", "", StringComparison.OrdinalIgnoreCase).Replace("Number", "", StringComparison.OrdinalIgnoreCase)
                                                     .Replace("Text", "", StringComparison.OrdinalIgnoreCase).Replace("Than", "", StringComparison.OrdinalIgnoreCase)
                                                     // (fix198: "EqualsString", as Text: it wasn't a comparison the tool knew.)
-                                                    .Replace("String", "", StringComparison.OrdinalIgnoreCase).ToLowerInvariant();
+                                                    .Replace("String", "", StringComparison.OrdinalIgnoreCase)
+                                                    // (fix215h: EqualBoolean, NotEqualBoolean, EqualDecimal, GreaterDate…: the type in the name, as Text.)
+                                                    .Replace("Boolean", "", StringComparison.OrdinalIgnoreCase).Replace("Bool", "", StringComparison.OrdinalIgnoreCase)
+                                                    .Replace("Integer", "", StringComparison.OrdinalIgnoreCase).Replace("Decimal", "", StringComparison.OrdinalIgnoreCase)
+                                                    .Replace("Date", "", StringComparison.OrdinalIgnoreCase).Replace("Choice", "", StringComparison.OrdinalIgnoreCase)
+                                                    .Replace("Collection", "", StringComparison.OrdinalIgnoreCase).ToLowerInvariant();
+        if (opText.EndsWith("to", StringComparison.Ordinal) && opText.Length > 4) opText = opText[..^2];
         WfOp? op = opText switch
         {
             "equal" or "equals" or "eq" or "is" => WfOp.Equal,
@@ -38676,6 +38792,8 @@ public static class NxEdits
                 if (System.Contains(domain) || domain.Length < 2 || name.Length < 2 || domain.Contains('.') && domain.Contains("http", StringComparison.OrdinalIgnoreCase)) continue;
                 if (Regex.IsMatch(domain, @"^[nrtbfuv]$|^x[0-9a-f]+$", RegexOptions.IgnoreCase)) continue;   // \n, \t,   written out
                 if (Regex.IsMatch(name, @"^u[0-9a-fA-F]{4}")) continue;
+                // (fix215h) An escape written out inside text ("odata=verbose\nContent-Type" in a header): not an account.
+                if (Regex.IsMatch(name, @"^[nrt][A-Z]") || Regex.IsMatch(name, @"(?i)^[nrt]?(content-type|accept|authorization|if-match|x-http-method|odata)") || Regex.IsMatch(domain, @"(?i)^(verbose|nometadata|minimalmetadata|fullmetadata|json|xml|utf-8|text|html|charset)$")) continue;
                 Add(name.Contains(' ') || Regex.IsMatch(name, "(?i)group|team|approvers|owners|members|admins|managers|staff|all") ? "group" : "person", $"{domain}\\{name}", item.Name);
             }
             foreach (Match m in Mail.Matches(t)) Add("email", m.Value, item.Name);
@@ -38683,6 +38801,9 @@ public static class NxEdits
             {
                 if (!Uri.TryCreate(m.Value, UriKind.Absolute, out var u)) continue;
                 var h = u.Host.ToLowerInvariant();
+                // (fix215h) Sign-in services and the placeholders of examples (domain.sharepoint.com, yourtenant…): nothing to point elsewhere.
+                if (h.EndsWith("microsoftonline.com") || h.EndsWith("windows.net") && h.StartsWith("login") || h.EndsWith("graph.microsoft.com")
+                    || Regex.IsMatch(h, @"^(domain|domain-admin|tenant|tenant-admin|yourtenant|yourdomain|example|mytenant)\.sharepoint\.com$") || h.EndsWith("example.com") || h.EndsWith("example.org")) continue;
                 if (h.EndsWith("schemas.microsoft.com") || h.EndsWith("w3.org") || h.EndsWith("nintex.com") || h.EndsWith("schemas.xmlsoap.org") || h.EndsWith("microsoft.com") || h.Contains("xmlns") || h.EndsWith("nintex.io")) continue;
                 // Pictures and other public files (Quickbase's own icons, images.quickbase.com/si/16/220-point_gray.png, used by
                 // formulas that show a coloured dot): they work as they are after the move, so nothing to answer.
@@ -38720,6 +38841,14 @@ public static class NxEdits
     /// A definition's text as it reads: JSON's strings decoded (so an escaped new line isn't taken for DOMAIN\name, and a
     /// definition kept as JSON inside a string is opened too), XML's entities decoded.
     /// </summary>
+    static bool MetaKey(string k)
+    {
+        var l = k.ToLowerInvariant();
+        return l is "schema" or "schemas" or "description" or "summary" or "example" or "examples" or "x-example" or "default-description" or "securitydefinitions" or "security"
+            or "authorizationurl" or "tokenurl" or "refreshurl" or "helptext" or "help" or "documentation" or "externaldocs" or "definitions" or "paths" or "info" or "openapi" or "swagger"
+            || l.StartsWith("x-ntx-introspection", StringComparison.Ordinal) || l.StartsWith("x-ms-", StringComparison.Ordinal) || l.EndsWith(".schema", StringComparison.Ordinal);
+    }
+
     static string Readable(string text)
     {
         var trimmed = text.TrimStart();
@@ -38731,7 +38860,9 @@ public static class NxEdits
                 {
                     switch (n)
                     {
-                        case JsonObject o: foreach (var (_, v) in o) Walk(v, depth); break;
+                        // (fix215h) Not a connector's own description of itself (its schema, examples, sign-in addresses): the
+                        // EQS workflow listed login.microsoftonline.com and domain.sharepoint.com, which aren't in its steps.
+                        case JsonObject o: foreach (var (k, v) in o) if (!MetaKey(k)) Walk(v, depth); break;
                         case JsonArray a: foreach (var v in a) Walk(v, depth); break;
                         case JsonValue v when v.TryGetValue<string>(out var str):
                             var st = str.TrimStart();
@@ -39096,6 +39227,24 @@ public static class NacFormReader
             var hidden = new NxControl { Id = Str(v["id"]) ?? "var_" + col, Name = name, Title = name, Kind = NxControlKind.Calculated, Column = col, Formula = Inline(fx), Visible = false, Span = 12 };
             form.Pages[^1].Rows.Add(new List<NxControl> { hidden });
         }
+        // (fix215j) The titles the export gives its columns ({"internalName"/"id": …, "displayName"/"title": …} anywhere in it):
+        // a long title's internal name is cut and numbered in the order the columns were made, so on another site it can be
+        // another column's (Commercial Networks' "Brand (O) - Cost Code 3 - Disp Fee" bound to Brand (M)'s).
+        var titles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        void Titles(JsonNode? n, int depth)
+        {
+            if (depth > 12) return;
+            if (n is JsonArray a) { foreach (var x in a) Titles(x, depth + 1); return; }
+            if (n is not JsonObject o) return;
+            var key = new[] { "internalName", "InternalName", "staticName", "columnName", "fieldName", "variableId", "id" }.Select(k => Str(o[k])).FirstOrDefault(v => v is { Length: > 0 });
+            var title = new[] { "displayName", "DisplayName", "title", "Title" }.Select(k => Str(o[k])).FirstOrDefault(v => v is { Length: > 0 });
+            if (key is not null && title is not null && o["widget"] is null && !key.Equals(title, StringComparison.Ordinal)) titles.TryAdd(key, title);
+            foreach (var (k, v) in o) if (k != "rows" && k != "properties") Titles(v, depth + 1);
+        }
+        Titles(root["variableContext"], 0); Titles(root["dataSources"], 0); Titles(root["listColumns"], 0); Titles(root["columns"], 0); Titles(root["fields"], 0);
+        Titles(root["sharePointList"], 0); Titles(root["list"], 0); Titles(root["dataSource"], 0); Titles(root["contextVariables"], 0);
+        foreach (var c in form.Controls().Where(c => c.Column is not null))
+            if (titles.TryGetValue(c.Column!, out var ct)) c.ColumnTitle = Regex.Replace(ct, @"^(Item|Current item|List)\s*[:>]\s*", "", RegexOptions.IgnoreCase);
         LabelLooks(root, form);
         // Bound to a SharePoint list: its controls fill the list's columns (SharePoint internal names), and the form names its list.
         // (The list named in more ways than one: by its title or name, under settings, sharePointList, list or dataSource, or
@@ -39279,6 +39428,10 @@ public static class NacFormReader
                 if (ctl.Suffix is null && (Regex.IsMatch(ctl.Title, @"\b(percent|percentage|pct)\b|\(%\)|%\s*$", RegexOptions.IgnoreCase)
                     || Regex.IsMatch(ctl.Title, @"\brate\b", RegexOptions.IgnoreCase) && !Regex.IsMatch(ctl.Title, @"\b(hourly|hour|daily|day|weekly|monthly|heart|exchange|pay|bill|billing|flow|bit|frame|sample|refresh|respiratory|pulse|unit|per)\b", RegexOptions.IgnoreCase)) && ctl.Kind == NxControlKind.Number) ctl.Suffix = "%";   // (a rate is a percentage unless it is per something: fix195, "Hourly rate", "Heart rate", "Exchange rate")
             }
+            // (fix215j) Said to be a checkbox: kept one (every other yes/no is Nintex's switch).
+            if (ctl.Kind == NxControlKind.YesNo)
+                foreach (var k in new[] { "displayType", "displayAs", "viewType", "style", "appearance", "variant", "showAs", "displayMode", "renderAs" })
+                    if (Str(p[k]) is { } cv0 && cv0.Contains("check", StringComparison.OrdinalIgnoreCase)) { ctl.CheckBoxLook = true; break; }
             if (ctl.Kind == NxControlKind.YesNo)
                 foreach (var k in new[] { "displayType", "displayAs", "viewType", "style", "type", "appearance", "variant", "showAs" })
                     if (Str(p[k]) is { } yv && (yv.Contains("switch", StringComparison.OrdinalIgnoreCase) || yv.Contains("toggle", StringComparison.OrdinalIgnoreCase))) { ctl.Switch = true; break; }
@@ -39296,6 +39449,20 @@ public static class NacFormReader
                     if ((lk.Contains("display") || lk.Contains("style") || lk.Contains("type") || lk.Contains("mode") || lk.Contains("appearance") || lk.Contains("format") || lk.Contains("control") || lk.Contains("render"))
                         && (sv is "switch" or "toggle" or "toggleswitch" or "toggle-switch" or "slider" || sv.EndsWith("switch") || sv.EndsWith("toggle"))) { ctl.Switch = true; break; }
                 }
+            }
+            // (fix215h) A yes/no with words for on and off (Yes / No beside it) is Nintex's switch; one without is its checkbox
+            // with its label beside it (fix174, the client's restock form). Conversion rules › Yes/No › Toggle makes them all switches.
+            if (ctl.Kind == NxControlKind.YesNo && !ctl.Switch)
+                foreach (var (k, v) in Flat(p))
+                {
+                    var lk = k.ToLowerInvariant();
+                    if (lk.Contains("rule") || lk is "title" or "name" or "helptext" or "tooltip" || !(lk.Contains("text") || lk.Contains("label") || lk.Contains("caption"))) continue;
+                    if ((Str(v) ?? "").Trim().ToLowerInvariant() is "yes" or "no" or "on" or "off" or "true" or "false") { ctl.Switch = true; break; }
+                }
+            if (ctl.Kind == NxControlKind.YesNo)
+            {
+                ctl.SwitchOn = new[] { "trueText", "trueLabel", "yesText", "yesLabel", "onText", "checkedText", "textWhenOn", "trueValueText" }.Select(k => Str(p[k])).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+                ctl.SwitchOff = new[] { "falseText", "falseLabel", "noText", "noLabel", "offText", "uncheckedText", "textWhenOff", "falseValueText" }.Select(k => Str(p[k])).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
             }
             if (widget == "address") ctl.Notes.Add("An address: one multiple-lines box (street, city, postcode on their lines); split it into text inputs if the parts are kept apart.");
             if (widget == "barcode") ctl.Notes.Add("A barcode: a text input people can type into; add Power Apps' Barcode reader control beside it (its OnScan sets this box) for scanning on a phone.");
@@ -39389,11 +39556,14 @@ public static class NacFormReader
                         if (Regex.IsMatch(ck, @"(^|\.)(css|custom)?class(name)?(es)?$|cssclass", RegexOptions.IgnoreCase) && Str(cval) is { Length: > 0 } cls)
                             ctl.CssClasses.AddRange(cls.Split(new[] { ' ', ',', ';' }, StringSplitOptions.RemoveEmptyEntries));
                     // (fix202) Aligned by the label's own setting, not in its text (Investigator Cases' "Created By:" on the right):
-                    // its text in a block so aligned.
-                    if (Flat(p).Where(x => Regex.IsMatch(x.Key, @"(^|\.)(text)?(align(ment)?|justify(content)?|horizontalalign(ment)?|textalign)$", RegexOptions.IgnoreCase))
-                            .Select(x => (Str(x.Value) ?? "").ToLowerInvariant()).FirstOrDefault(v => v is "right" or "end" or "center" or "centre" or "flex-end") is { } la
-                        && !Regex.IsMatch(ctl.Html, @"text-align\s*:", RegexOptions.IgnoreCase))
-                        ctl.Html = $"<div style=\"text-align:{(la is "center" or "centre" ? "center" : "right")}\">{ctl.Html}</div>";
+                    // its text in a block so aligned. (fix215j: also "2"/"1" for right/centre, a style setting's text-align, a class.)
+                    var la0 = Flat(p).Where(x => Regex.IsMatch(x.Key, @"(^|\.)(text)?(align(ment)?|justify(content)?|horizontalalign(ment)?|textalign)$", RegexOptions.IgnoreCase))
+                            .Select(x => (Str(x.Value) ?? "").ToLowerInvariant()).Select(v => v switch { "2" => "right", "1" => "center", _ => v })
+                            .FirstOrDefault(v => v is "right" or "end" or "center" or "centre" or "flex-end" or "textright" or "text-right" or "alignright" or "align-right");
+                    la0 ??= Flat(p).Select(x => Regex.Match(Str(x.Value) ?? "", @"text-align\s*:\s*(right|center|end)", RegexOptions.IgnoreCase)).Where(m => m.Success).Select(m => m.Groups[1].Value.ToLowerInvariant()).FirstOrDefault();
+                    if (la0 is null && ctl.CssClasses.Any(k => Regex.IsMatch(k, @"(^|-)(text-)?right$|align-?right", RegexOptions.IgnoreCase))) la0 = "right";
+                    if (la0 is not null && !Regex.IsMatch(ctl.Html, @"text-align\s*:", RegexOptions.IgnoreCase))
+                        ctl.Html = $"<div style=\"text-align:{(la0 is "center" or "centre" ? "center" : "right")}\">{ctl.Html}</div>";
                     ctl.Column = null;
                     break;
                 case NxControlKind.Image:
@@ -39594,6 +39764,37 @@ public static class NacFormReader
         return p["templateForm"] as JsonObject ?? (p["rows"] is JsonArray { Count: > 0 } ? p : null);
     }
 
+    /// <summary>
+    /// (fix215h) The value a "set value" rule gives, as a Nintex formula, in the shapes its exports have: a formula ({raw},
+    /// {formula}, {expression}), another control or variable ({variableId} / {identifier} / {name}), a value ({value}, {text},
+    /// nested), plain text, a number or yes/no. Null when there's none (PSS's 8 date and text rules weren't read: only {raw}
+    /// and plain values were).
+    /// </summary>
+    static string? RuleValue(JsonNode? n, int depth = 0)
+    {
+        static string Q(string v) => "\"" + v.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        switch (n)
+        {
+            case null: return null;
+            case JsonValue v: return v.TryGetValue<string>(out var s) ? (s.TrimStart().StartsWith("{") && depth < 3 ? TryParse(s, depth) ?? Q(s) : Q(s)) : v.ToJsonString();
+            case JsonObject o when depth < 4:
+                foreach (var k in new[] { "raw", "formula", "expression", "fx" })
+                    if (Str(o[k]) is { Length: > 0 } f) return f;
+                foreach (var k in new[] { "variableId", "identifier", "controlId", "variableName", "name" })
+                    if (Str(o[k]) is { Length: > 0 } id && !(k == "name" && o.Count > 2)) return id.TrimStart().StartsWith("[") ? id : $"[Form].[{id}]";
+                foreach (var k in new[] { "value", "text", "data", "literal", "default" })
+                    if (o[k] is { } inner && RuleValue(inner, depth + 1) is { } iv) return iv;
+                return null;
+            case JsonArray a when a.Count == 1: return RuleValue(a[0], depth + 1);
+        }
+        return null;
+    }
+
+    static string? TryParse(string s, int depth)
+    {
+        try { return RuleValue(JsonNode.Parse(s), depth + 1); } catch (JsonException) { return null; }
+    }
+
     /// <summary>The form's rules (show/hide, read-only, required) put on their controls, as Nintex formulas to translate.</summary>
     static void Rules(JsonObject root, NxForm form, Dictionary<string, NxControl> byId)
     {
@@ -39648,7 +39849,7 @@ public static class NacFormReader
                             case "value":
                                 // The value it sets (a formula, or a plain value): the app's field shows it (its Default). In the
                                 // else: while the condition isn't true (fix184: an else's value was dropped).
-                                var raw = t["value"] is JsonObject vo ? Str(vo["raw"]) : t["value"] is JsonValue vv ? (vv.TryGetValue<string>(out var vs) ? "\"" + vs.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : vv.ToJsonString()) : null;
+                                var raw = RuleValue(t["value"]) ?? RuleValue(t["setValue"]) ?? RuleValue(t["newValue"]) ?? RuleValue(t["formula"]) ?? RuleValue(t["expression"]);
                                 if (raw is { Length: > 0 }) { ctl.ValueFormula = Inline(raw); ctl.ValueRule = name; ctl.ValueSets.Add((Unnot(c), ctl.ValueFormula)); fr.Targets++; fr.TargetId ??= ctl.Id; }
                                 else ctl.Notes.Add($"The rule “{name}” sets its value: that isn't converted; set its Default in Studio.");
                                 break;
@@ -40527,12 +40728,30 @@ public static class NxListColumns
         }
         if (byTitleToo.Count > 0)
             form.Notes.Add($"Kept in no column in Nintex, bound by their titles to the list's columns: {string.Join(", ", byTitleToo.Take(30))}.");
+        var claimedByName = new HashSet<string>(form.Controls().Where(c => c.Column is not null && !inRows.Contains(c)).Select(c => byName.GetValueOrDefault(Key(c.Column!))?.InternalName).OfType<string>(), StringComparer.OrdinalIgnoreCase);
         foreach (var c in form.Controls().Where(c => c.Column is not null && !inRows.Contains(c) && c.Kind != NxControlKind.Repeating))
         {
             var col = Key(c.Column!);
             // The column's own name first, then that name as its title, then the control's title (fix194: the control's title
             // came before the column's decoded name, and "Department" bound a control kept in "Approval Status").
             var f = byName.GetValueOrDefault(col) ?? byTitle.GetValueOrDefault(Key(Decoded(col))) ?? byTitle.GetValueOrDefault(Key(col)) ?? byTitle.GetValueOrDefault(Key(c.Title));
+            // (fix215j) The column's title as the export names it, when the internal name finds another title (a cut, numbered
+            // name made in another order on this site): the column of that title.
+            if (c.ColumnTitle is { Length: > 0 } ctl0)
+            {
+                var want = byTitle.GetValueOrDefault(Key(ctl0)) ?? byTitle.GetValueOrDefault(Key(System.Text.RegularExpressions.Regex.Replace(ctl0, @"\s*\(\d+\)$", "")));
+                if (want is not null && (f is null || !Key(f.Title).Equals(Key(want.Title), StringComparison.OrdinalIgnoreCase))) f = want;
+            }
+            // (fix215j) The list's own titles (read from the site when it's picked in Connect): a control whose title is exactly
+            // one column's title, bound by its name to a column of another title, gets the column of its title, unless another
+            // control is bound to that one by name (a cut, numbered internal name: "Brand (O) Cost Code 3 Disp Fee" on Brand (M)'s).
+            if (f is not null && c.Title is { Length: > 3 } ctt && bySquash.TryGetValue(Squash(Key(ctt)), out var byT) && Squash(Key(byT.Title)) == Squash(Key(ctt))
+                && !ReferenceEquals(byT, f) && Squash(Key(f.Title)) != Squash(Key(ctt)) && !claimedByName.Contains(byT.InternalName)
+                && f.Type == byT.Type
+                && System.Text.RegularExpressions.Regex.IsMatch(Key(Decoded(col)), @"\d$|…|\.\.\.") )
+                f = byT;
+            // (fix215j) Not found by name or title: the same name or title without its spaces and marks ("Submittedby", "Urgent?").
+            f ??= bySquash.GetValueOrDefault(Squash(Key(Decoded(col)))) ?? bySquash.GetValueOrDefault(Squash(Key(c.Title)));
             if (f is null) { missing.Add($"{c.Title} ({c.Column})"); c.Column = null; continue; }
             bound++;
             c.Column = f.InternalName;
@@ -42088,6 +42307,13 @@ public sealed class NxControl
     public bool Collapsed { get; set; }
     /// <summary>A yes/no shown as a switch in Nintex (else Nintex's checkbox with its label beside it, fix174).</summary>
     public bool Switch { get; set; }
+    /// <summary>(fix215j) A yes/no its export says is shown as a checkbox.</summary>
+    public bool CheckBoxLook { get; set; }
+    /// <summary>(fix215j) The title of the column it's kept in, as the export names it (its internal name can point at another column on another site).</summary>
+    public string? ColumnTitle { get; set; }
+    /// <summary>(fix215h) The switch's words when on and off (Nintex's Yes / No by default).</summary>
+    public string? SwitchOn { get; set; }
+    public string? SwitchOff { get; set; }
     /// <summary>Other IDs the export names it by (its variable's ID, a rule's identifier), fix175.</summary>
     public List<string> Aliases { get; set; } = new();
     public int? MaxLength { get; set; }
@@ -44677,7 +44903,7 @@ public sealed partial class PowerAppsYaml
         // click elsewhere and left a gap under it.)
         if (ListForm && Pick("Choice", "auto") is not ("dropdown" or "combobox"))
             foreach (var c in form.Controls().Where(c => c.Kind == NxControlKind.MultiChoice && !c.Buttons && c.Choices.Count is > 0 and <= 60 && !c.Terms && !rowOf.ContainsKey(c)
-                         && Pick("DropChoice", "boxes") == "boxes" && !c.FillIn
+                         && Pick("DropChoice", "combobox") == "boxes" && !c.FillIn   // (fix215j: the combo box by default again: Investigator Cases' gap and box that didn't shut, reported three times)
                          && !(form.Dataverse is not null && c.Column is not null && !TextBacked(c))))
             { c.DropBoxes = true; c.Buttons = true; c.Inline = false; }
         // (fix204) A Choice - Multiple drop-down with "Allow fill-in": checkboxes with their "Other" box (the box of checkboxes
@@ -44712,6 +44938,8 @@ public sealed partial class PowerAppsYaml
         if (!ListForm) onVisible.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {(r.MinRows > 1 && Inner(r).Count == 0 && !rowOf.ContainsKey(r) ? $"ForAll(Sequence({r.MinRows}), {Record(r)})" : Record(r))})"));
         if (ListForm) onVisible.AddRange(Repeats().Select(LoadRows));
         foreach (var g in collapsedGroups) onVisible.Add($"Set(varShut_{g}, true)");
+        // (fix215j) A group open in Nintex opens again with the next item (Commercial Networks' Group30 stayed shut from the last one).
+        foreach (var g in openGroups.Distinct()) onVisible.Add($"Set(varShut_{g}, false)");
         // Read or edited: as the list screen opened it, else as the link says (Mode=view), fix193.
         if (ReadsInEdit) onVisible.Add("If(IsBlank(varRead), Set(varRead, Lower(Coalesce(Param(\"Mode\"), Param(\"mode\"), \"\")) = \"view\"))");
         // Buttons' clicks start unclicked each time the form opens (rule-event-click, fix183).
@@ -44937,6 +45165,11 @@ public sealed partial class PowerAppsYaml
                 foreach (var k in Enumerable.Reverse(new[] { keep }.Concat(others).ToList()))
                     if (k.Props.FirstOrDefault(q => q.Item1 == "Visible").Item2 is { Length: > 0 } vis && vis != "true" && !Regex.IsMatch(vis, @"\b(Parent|Self)\.") && Upd(k) is { } uk)
                         merged = $"If({vis}, {uk}, {merged})";
+                // (fix215j) One card a page (Commercial Networks' State on all seven): which page is open says whose value it is,
+                // as a Switch, without the fallbacks no page reaches.
+                var pages = new[] { keep }.Concat(others).Select(k => (k, m: Regex.Match(k.Props.FirstOrDefault(q => q.Item1 == "Visible").Item2 ?? "", @"^\(?\s*Coalesce\(varPage, 1\) = (\d+)\s*\)?$"))).ToList();
+                if (pages.All(x => x.m.Success) && pages.Select(x => x.m.Groups[1].Value).Distinct().Count() == pages.Count && pages.All(x => Upd(x.k) is { Length: > 0 }))
+                    merged = $"Switch(Coalesce(varPage, 1), {string.Join(", ", pages.Select(x => $"{x.m.Groups[1].Value}, {Upd(x.k)}"))}, {Upd(keep)})";
                 var ui = keep.Props.FindIndex(q => q.Item1 == "Update");
                 keep.Props[ui] = ("Update", merged!);
             }
@@ -44946,6 +45179,8 @@ public sealed partial class PowerAppsYaml
             {
                 var rk = keep.Props.FindIndex(q => q.Item1 == "Required");
                 var either = string.Join(" || ", reqs.Select(x => x.r == "true" && x.k.Props.FirstOrDefault(q => q.Item1 == "Visible").Item2 is { Length: > 0 } v0 && x.k != keep && !Regex.IsMatch(v0, @"\b(Parent|Self)\.") ? $"({v0})" : $"({x.r})").Distinct());
+                // (fix215j) One of them always required: just true ((true) || … always is).
+                if (reqs.Any(x => x.r == "true" && (x.k == keep || x.k.Props.FirstOrDefault(q => q.Item1 == "Visible").Item2 is not { Length: > 0 } || x.k.Props.First(q => q.Item1 == "Visible").Item2 == "true"))) either = "true";
                 if (rk >= 0) keep.Props[rk] = ("Required", either); else keep.Props.Add(("Required", either));
                 foreach (var k in others) { var ri = k.Props.FindIndex(q => q.Item1 == "Required"); if (ri >= 0) k.Props[ri] = ("Required", "false"); }
             }
@@ -45102,7 +45337,7 @@ public sealed partial class PowerAppsYaml
             : "SubmitForm(frmMain)";
         var before = rowComputed.Count > 0 ? string.Join("; ", rowComputed.Distinct()) + ";\n" : "";
         var submit = before + (SubmitChecks() is { Count: > 0 } checks
-            ? "If(\n    " + string.Join(",\n    ", checks.Select(c => $"{c.When}, Notify({NotifyText(c.Message)}, NotificationType.Error)")) + ",\n    " + save + "\n)"
+            ? WithMissing("If(\n    " + string.Join(",\n    ", checks.Select(c => $"{c.When}, Notify({NotifyText(c.Message)}, NotificationType.Error)")) + ",\n    " + save + "\n)")
             : save);
         // Each button as wide as its text on one line ("Send for approval" wrapped at 150), lined up from the right.
         var cw = int.Parse(ButtonWidth(form.CancelText), CultureInfo.InvariantCulture);
@@ -45168,7 +45403,8 @@ public sealed partial class PowerAppsYaml
             new("rectBrowseBand", Label, Props: new() { ("Text", "\"\""), ("Fill", navy), ("X", "rectBrowsePanel.X"), ("Y", "rectBrowsePanel.Y"), ("Width", "rectBrowsePanel.Width"), ("Height", "64") }),
             new("lblBrowseTitle", Label, Props: new() { ("Text", Str(form.List ?? form.Name)), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 12"), ("Width", "rectBrowsePanel.Width - 64"),
                 ("Height", "40"), ("Size", "18"), ("FontWeight", "FontWeight.Bold"), ("Color", "RGBA(255, 255, 255, 1)") }),
-            new("txtBrowseSearch", TextInput, Props: new() { ("HintText", Str("Search...")), ("Default", "\"\""), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 84"),
+            // (fix215j) What it searches, by name (the reviewers: "Search..." didn't say).
+            new("txtBrowseSearch", TextInput, Props: new() { ("HintText", Str(cols.Count(x => x.Search is not null) is var ns && ns == 0 ? "Search by title or ID" : "Search " + string.Join(", ", cols.Where(x => x.Search is not null).Select(x => x.Title).Take(4)) + (ns > 4 ? "…" : "") + " or ID")), ("Default", "\"\""), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 84"),
                 ("Width", "Min(480, rectBrowsePanel.Width - 220)"), ("Height", "36"), ("Size", "11"), ("BorderColor", "RGBA(138, 136, 134, 1)"), ("FocusedBorderThickness", "1"),
                 ("RadiusTopLeft", "2"), ("RadiusTopRight", "2"), ("RadiusBottomLeft", "2"), ("RadiusBottomRight", "2") }),
             new("btnBrowseNew", Button, Props: new() { ("Text", "\"+ New\""), ("OnSelect", (ReadsInEdit ? "Set(varRead, false); " : "") + "Set(varItem, Blank()); NewForm(frmMain); Navigate(FormScreen)" + go),
@@ -45213,7 +45449,10 @@ public sealed partial class PowerAppsYaml
             // it shows (Power Apps' column selection), a collection read every column and a list of more than twelve person,
             // lookup, managed-metadata and workflow-status columns was refused ("exceeds the lookup column threshold"). The
             // search and sort stay in the app (not asked of SharePoint: fix193's refusals); the first rows up to the app's limit.
-            ("Items", BrowseItems(cols, form.Dataverse is null ? $"Filter(Sort({DataSource}, ID, SortOrder.Descending), IsBlank(txtBrowseSearch.Text) || {search})" : $"Filter(colBrowse, IsBlank(txtBrowseSearch.Text) || {search})")),
+            // (fix215h) Its own columns asked for by name (ShowColumns: SharePoint's $select): Power Apps otherwise asks for every
+            // column the app uses anywhere — the form's too — and a list of more than twelve person and lookup columns was still
+            // refused ("lookup column threshold"), the list screen empty.
+            ("Items", BrowseItems(cols, form.Dataverse is null ? $"Filter(ShowColumns(Sort({DataSource}, ID, SortOrder.Descending), {string.Join(", ", new[] { "ID", "Title" }.Concat(browseFields).Distinct(StringComparer.OrdinalIgnoreCase))}), IsBlank(txtBrowseSearch.Text) || {search})" : $"Filter(colBrowse, IsBlank(txtBrowseSearch.Text) || {search})")),
             ("TemplateSize", "52"), ("TemplatePadding", "0"), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 171"), ("Width", "rectBrowsePanel.Width - 64"), ("Height", "rectBrowsePanel.Height - 191"),
             ("TemplateFill", $"If(ThisItem.IsSelected, {tint}, RGBA(255, 255, 255, 1))"),
             ("OnSelect", ViewIt + go),
@@ -45249,9 +45488,14 @@ public sealed partial class PowerAppsYaml
         browseFields.Clear();
         var list = new List<(string, string, string?, string?)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var c in form.Controls())
+        // (fix215j) The form's first four fields, its Status (what reviewers look for), then who made the item and when, and who
+        // changed it last (C-VOTE's and Commercial Networks' reviewers).
+        var sharePoint = form.Dataverse is null;
+        var status = form.Controls().FirstOrDefault(c => c.Column is { } sc && Regex.IsMatch(sc, @"^(Status|_?Status\d*|Request_?Status|Approval_?Status)$", RegexOptions.IgnoreCase) && !c.Multi && c.Kind != NxControlKind.MultiChoice && !rowOf.ContainsKey(c));
+        var max = sharePoint ? (status is null ? 4 : 3) : 5;
+        foreach (var c in form.Controls().Where(x => x != status).Concat(status is null ? Array.Empty<NxControl>() : new[] { status }))
         {
-            if (list.Count == 5) break;
+            if (list.Count >= max && c != status) continue;
             if (c.Column is not { } col || rowOf.ContainsKey(c) || !seen.Add(col) || c.Multi || c.Kind == NxControlKind.MultiChoice || forcedMulti.Contains(c)) continue;
             var x = $"ThisItem.{Quote(col)}";
             const string dash = "\"—\"";
@@ -45283,6 +45527,13 @@ public sealed partial class PowerAppsYaml
             };
             browseFields.Add(q);
             list.Add((c.Title.Length > 0 ? c.Title : col, v, search, sort));
+        }
+        if (sharePoint && ListForm)
+        {
+            const string dash2 = "\"—\"";
+            if (!seen.Contains("Created")) { browseFields.Add("Created"); list.Add(("Created", $"If(IsBlank(ThisItem.Created), {dash2}, Text(ThisItem.Created, \"mm/dd/yyyy\"))", null, "Created")); }
+            if (!seen.Contains("Author")) { browseFields.Add("Author"); list.Add(("Created By", $"Coalesce(ThisItem.Author.DisplayName, {dash2})", null, "Author.DisplayName")); }
+            if (!seen.Contains("Editor")) { browseFields.Add("Editor"); list.Add(("Modified By", $"Coalesce(ThisItem.Editor.DisplayName, {dash2})", null, "Editor.DisplayName")); }
         }
         return list;
     }
@@ -45349,6 +45600,7 @@ public sealed partial class PowerAppsYaml
                 // folded from the start, its cards couldn't be seen in Studio).
                 var open = !c.NoHeader && c.Collapsible ? $"!Coalesce(varShut_{gn}, false)" : null;
                 if (open is not null && c.Collapsed) collapsedGroups.Add(gn);
+                if (open is not null && !c.Collapsed) openGroups.Add(gn);
                 var inner = And(And(outer, Visible(c)), open);
                 // Nintex's box of fields beside another (quantities beside their checkbox): one bordered card, its fields one under
                 // another inside it, as Nintex shows it (separate cards flowed into the form's two columns, fix174).
@@ -45495,7 +45747,11 @@ public sealed partial class PowerAppsYaml
                 if (formula is null) Note(c, "Its formula couldn't be translated to Power Fx: it shows nothing until its Text is set.");
                 var n0 = names[c];
                 var props0 = new List<(string, string)> { ("DataField", c.Column is null ? "\"\"" : Str(c.Column)), ("DisplayName", Str(c.Title)), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", "110") };
-                if (c.Column is not null) props0.Add(("Update", formula ?? $"ThisItem.{Quote(c.Column)}"));
+                // (fix215j) A form variable kept in a column (classic forms' _spfv_ columns: PrintDate, Modified Date) that reads
+                // the clock: written when the item is made, then kept, not rewritten on every save (Commercial Networks' reviewer
+                // #3). The FormVariables rule "every" writes it on every save, as Nintex did.
+                var clock = formula is not null && Regex.IsMatch(formula, @"\b(Now|Today)\(\)") && Pick("FormVariables", "first") != "every";
+                if (c.Column is not null) props0.Add(("Update", formula is null ? $"ThisItem.{Quote(c.Column)}" : clock ? $"If(frmMain.Mode = FormMode.New || IsBlank(ThisItem.{Quote(c.Column)}), {formula}, ThisItem.{Quote(c.Column)})" : formula));
                 if (And(outer, Visible(c)) is { } v0) props0.Add(("Visible", v0));
                 // Studio's four controls, as on every field's card (fix171); the error under the value.
                 yield return new Y($"dc_{n0}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props0, Children: CardKids(n0, c.HtmlResult
@@ -45530,7 +45786,9 @@ public sealed partial class PowerAppsYaml
         // #3/#8/#9). A column several controls fill (Nintex shows one or another by the request's type): the first card is bound
         // and saves the first of them that has picks; the others show the item's value (two cards on one column clash).
         var owner = several && Owner(c);
-        if (several) variant = "ClassicTextualEdit";
+        // (fix215j) Studio's own variant for a column of several (Commercial Networks' reviewer #1: ClassicTextualEdit types
+        // the card's Default as text, a table of picks isn't).
+        if (several) variant = "ClassicComboBoxEdit";
         if (setBy is not null && input.Props is { } ip && ip.FindIndex(p => p.Item1 == "DefaultSelectedItems") is var di and >= 0)
         {
             // A column of several: its picks are the input's own (the card isn't bound), so the rules set them there. One kept
@@ -45542,7 +45800,9 @@ public sealed partial class PowerAppsYaml
         // (Its Default, Update and Required its own, as a bound card's: without them Studio fills a card bound to nothing with its
         // template's placeholders, %QUALIFIED_DATACARD_FIELD_VALUE.ID% and %FieldValue.ID%.Text, which don't work, fix191.)
         var props = several
-            ? new List<(string, string)> { ("DataField", owner ? Str(field) : "\"\""), ("Default", $"ThisItem.{Quote(field)}"), ("DisplayName", Str(c.Title)), ("Required", req ?? "false"), ("Update", owner ? AllPicks(field) : Picks(c)),
+            // (fix215j) Its Default blank: the card's text variant types Default as text and a column of several is a table
+            // (Commercial Networks' "Expected Text value"); the inputs read the item's picks themselves (ThisItem.Column).
+            ? new List<(string, string)> { ("DataField", owner ? Str(field) : "\"\""), ("Default", "Blank()"), ("DisplayName", Str(c.Title)), ("Required", req ?? "false"), ("Update", owner ? AllPicks(field) : Picks(c)),
                 ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", height.ToString(CultureInfo.InvariantCulture)) }
             : new List<(string, string)>
         {
@@ -45976,7 +46236,7 @@ public sealed partial class PowerAppsYaml
     }
 
     /// <summary>The same height at a given width (a container's row adds its cells' heights before Studio knows widths).</summary>
-    static int HtmlHeightAt(string html, int width) =>
+    public static int HtmlHeightAt(string html, int width) =>
         (int)Math.Ceiling(1.2 * (24 + HtmlBlocks(html).Sum(b => b.Fixed + b.Line * Math.Max(1, (int)Math.Ceiling(b.Chars * b.CharWidth / Math.Max(width - 20, 100))))));
 
     static List<(int Fixed, int Line, int Chars, double CharWidth)> HtmlBlocks(string html)
@@ -45994,13 +46254,17 @@ public sealed partial class PowerAppsYaml
         text = Regex.Replace(text, @"<br\s*/?>", "\n", RegexOptions.IgnoreCase);
         // The innermost blocks only (a <div> holding <div>s counted its text twice), each block's margin once, its lines
         // after a <br> only their own height (fix182).
-        const string leaf = @"<(h[1-6]|p|div|li|tr|dt|dd)\b[^>]*>((?:(?!<(?:h[1-6]|p|div|li|tr|dt|dd)\b)[\s\S])*?)</\1>";   // (a table's rows a line each: fix184)
+        const string leaf = @"<(h[1-6]|p|div|li|tr|dt|dd)\b([^>]*)>((?:(?!<(?:h[1-6]|p|div|li|tr|dt|dd)\b)[\s\S])*?)</\1>";   // (a table's rows a line each: fix184)
         var found = new List<(string Tag, string Inner)>();
         for (var guard = 0; guard < 50; guard++)
         {
             var ms = Regex.Matches(text, leaf, RegexOptions.IgnoreCase);
             if (ms.Count == 0) break;
-            found.AddRange(ms.Select(m => (m.Groups[1].Value.ToLowerInvariant(), m.Groups[2].Value)));
+            // (fix215h) The block's own size (<p style="font-size: 20px">…): kept on its text, which was measured at the
+            // default size (PSS's "Investment Summary" under its heading cut off by the next row).
+            found.AddRange(ms.Select(m => (m.Groups[1].Value.ToLowerInvariant(),
+                Regex.Match(m.Groups[2].Value, @"font-size\s*:\s*[^;""']+", RegexOptions.IgnoreCase) is { Success: true } bs
+                    ? string.Join("\n", m.Groups[3].Value.Split('\n').Select(x => $"<span style=\"{bs.Value}\">{x}</span>")) : m.Groups[3].Value)));
             text = Regex.Replace(text, leaf, "\n", RegexOptions.IgnoreCase);
         }
         found.Add(("p", Regex.Replace(text, @"</?(h[1-6]|p|div|li|tr|dt|dd|table|tbody|thead)\b[^>]*>", "\n", RegexOptions.IgnoreCase)));
@@ -46012,9 +46276,12 @@ public sealed partial class PowerAppsYaml
         foreach (var (tag, inner) in found)
         {
             var first = true;
+            var carried = 0.0;   // (fix215h) a size opened before a <br> and still open after it: its later lines are as large
             foreach (var para in inner.Split('\n'))
             {
                 var plain = NacFormReader.Plain(para);
+                var opens = Regex.Matches(para, @"<(span|font|strong|b|em|i|u)\b[^>]*(font-size|size\s*=)", RegexOptions.IgnoreCase).Count;
+                var closes = Regex.Matches(para, @"</(span|font)>", RegexOptions.IgnoreCase).Count;
                 if (plain.Length == 0) continue;
                 var (fix, line, cw) = tag switch
                 {
@@ -46026,7 +46293,7 @@ public sealed partial class PowerAppsYaml
                 };
                 // (fix215) Larger letters set by a style (Nintex's rich text: <span style="font-size: 24px">) take more room:
                 // PSS's "Investment Summary" under its heading was cut off.
-                var px = basePx;
+                var px = Math.Max(basePx, carried);
                 foreach (Match fm in Regex.Matches(para, @"font-size\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|em|rem|%)?", RegexOptions.IgnoreCase))
                 {
                     var v = double.Parse(fm.Groups[1].Value, CultureInfo.InvariantCulture);
@@ -46035,6 +46302,7 @@ public sealed partial class PowerAppsYaml
                 }
                 if (Regex.Match(para, @"<font[^>]*\bsize\s*=\s*[""']?(\d)", RegexOptions.IgnoreCase) is { Success: true } fs)
                     px = Math.Max(px, fs.Groups[1].Value switch { "7" => 48, "6" => 32, "5" => 24, "4" => 18, _ => 16 });
+                if (opens > closes) carried = Math.Max(carried, px);
                 if (px > 0 && px * 1.5 > line) { line = (int)Math.Ceiling(px * 1.5); cw = Math.Max(cw, px * 0.56); fix = Math.Max(fix, (int)(px * 0.6)); }
                 list.Add((first ? fix : 0, line, plain.Length, cw));
                 first = false;
@@ -46044,6 +46312,7 @@ public sealed partial class PowerAppsYaml
     }
 
     readonly List<string> collapsedGroups = new();
+    readonly List<string> openGroups = new();
     readonly Dictionary<string, string> cardGroup = new(StringComparer.Ordinal);
     readonly HashSet<string> groupBars = new(StringComparer.Ordinal), boxCards = new(StringComparer.Ordinal);
 
@@ -46428,7 +46697,17 @@ public sealed partial class PowerAppsYaml
         var extra = 2 * line + ih + 6;
         foreach (var k in card.Children.Where(k => k.Name.StartsWith("err_", StringComparison.Ordinal) || k.Name.StartsWith("help_", StringComparison.Ordinal)))
             if (int.TryParse(Get(k, "Y"), out var ky)) Set(k, "Y", (ky + extra).ToString(CultureInfo.InvariantCulture));
-        if (int.TryParse(Get(card, "Height"), out var h)) Set(card, "Height", (h + extra).ToString(CultureInfo.InvariantCulture));
+        // (fix215h) Viewing an item: the link itself, as Nintex shows it (underlined, opens the address), not the two boxes.
+        const string editing = "Parent.DisplayMode <> DisplayMode.View";
+        foreach (var k in new[] { wl, input, dl, dt }) Set(k, "Visible", Get(k, "Visible") is { } kv ? $"({kv}) && {editing}" : editing);
+        card.Children.Add(new Y($"lnk_{n}", Label, Props: new()
+        {
+            ("Text", "Coalesce(Parent.Default, \"\")"), ("X", "30"), ("Y", y0.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"), ("Height", line.ToString(CultureInfo.InvariantCulture)),
+            ("Size", size), ("Underline", "true"), ("Color", "RGBA(0, 120, 212, 1)"), ("HoverColor", "RGBA(0, 90, 158, 1)"), ("Wrap", "false"),
+            ("OnSelect", "If(!IsBlank(Parent.Default), Launch(Parent.Default))"), ("Visible", "Parent.DisplayMode = DisplayMode.View"),
+            ("Tooltip", "Coalesce(Parent.Default, \"\")"), ("AccessibleLabel", "\"Open link\""),
+        }));
+        if (int.TryParse(Get(card, "Height"), out var h)) Set(card, "Height", $"If(Parent.DisplayMode = DisplayMode.View, {h}, {h + extra})");
     }
 
     /// <summary>
@@ -46569,6 +46848,14 @@ public sealed partial class PowerAppsYaml
     /// A Nintex form's footer as Nintex has it: Previous and Cancel (outlined) on the left, Next or Submit (the form's colour)
     /// on the right, with Nintex's texts (fix174: Back, Next and Cancel were on the right, all filled).
     /// </summary>
+    /// <summary>(fix215j) A save that stays on the form: varStay set just before the form is sent, after the checks.</summary>
+    static string StayThen(string submit)
+    {
+        foreach (var send in new[] { "SubmitForm(frmMain)", "IfError(Set(varSaved, Patch(" })
+            if (submit.LastIndexOf(send, StringComparison.Ordinal) is var i and >= 0) return submit[..i] + "Set(varStay, true); " + submit[i..];
+        return "Set(varStay, true); " + submit;
+    }
+
     List<Y> NintexFooter(List<Y> items, string submit, int cw, int sw)
     {
         var prev = form.PreviousText ?? "Previous";
@@ -46578,8 +46865,8 @@ public sealed partial class PowerAppsYaml
         var right = Math.Max(sw, nw);
         var submitProps = new List<(string, string)> { ("Text", Str(form.SubmitText)), ("OnSelect", submit), ("X", $"Parent.Width - {20 + right}"), ("Y", "Parent.Height - 60"), ("Width", right.ToString(CultureInfo.InvariantCulture)), ("Height", "40") };
         submitProps.AddRange(Filled());
-        if (Paged) submitProps.Add(("Visible", $"{PageNow} = {form.Pages.Count}"));
-        if (Browse) submitProps.Add(("DisplayMode", "If(frmMain.Mode = FormMode.View, DisplayMode.Disabled, DisplayMode.Edit)"));
+        // (fix215j) Not there on a form opened to read, as Cancel and Save aren't (it was there, greyed out, alone).
+        if (Paged || Browse) submitProps.Add(("Visible", string.Join(" && ", new[] { Paged ? $"{PageNow} = {form.Pages.Count}" : null, Browse ? "frmMain.Mode <> FormMode.View" : null }.OfType<string>())));
         items.Add(new("btnSubmit", Button, Props: submitProps));
         // Only Nintex's own buttons: no Edit (Nintex's form hasn't one, fix191). Cancel goes back to the list (Back() had nowhere
         // to go when the app opened on the form from a link) and, as in Nintex, isn't there on a form opened to read.
@@ -46608,10 +46895,16 @@ public sealed partial class PowerAppsYaml
         {
             var save = form.SaveText ?? "Save";
             var svw = int.Parse(ButtonWidth(save), CultureInfo.InvariantCulture);
-            items.Add(new("btnSave", Button, Props: new List<(string, string)> { ("Text", Str(save)), ("OnSelect", "Set(varStay, true); " + submit),
+            // (fix215j) Staying is set only when the save goes ahead (a failed check left it set, and the next Submit stayed too).
+            items.Add(new("btnSave", Button, Props: new List<(string, string)> { ("Text", Str(save)), ("OnSelect", StayThen(submit)),
                 ("Visible", "frmMain.Mode <> FormMode.View"), ("X", $"Parent.Width - {20 + right + 16 + svw}"), ("Y", "Parent.Height - 60"), ("Width", svw.ToString(CultureInfo.InvariantCulture)), ("Height", "40") }.Concat(Outlined()).ToList()));
             if (ok.IndexOf(mark, StringComparison.Ordinal) is var mi and >= 0)
-                frm.Props[at] = ("OnSuccess", ok[..(mi + mark.Length)] + $"If(Coalesce(varStay, false), Set(varStay, false); Set(varItem, Self.LastSubmit); EditForm(Self), {ok[(mi + mark.Length)..]})");
+                // (fix215j) Saved on a page of several: back on that page (EditForm put it on the first), as Nintex keeps it.
+                frm.Props[at] = ("OnSuccess", ok[..(mi + mark.Length)] + (Paged
+                    ? $"If(Coalesce(varStay, false), With({{p: Coalesce(varPage, 1)}}, Set(varStay, false); Set(varItem, Self.LastSubmit); EditForm(Self); Set(varPage, p)), {ok[(mi + mark.Length)..]})"
+                    : $"If(Coalesce(varStay, false), Set(varStay, false); Set(varItem, Self.LastSubmit); EditForm(Self), {ok[(mi + mark.Length)..]})"));
+                var si = items.FindIndex(y => y.Name == "btnSubmit");
+                if (si >= 0 && items[si].Props.FindIndex(x => x.Item1 == "OnSelect") is var oi and >= 0) items[si].Props[oi] = ("OnSelect", "Set(varStay, false); " + items[si].Props[oi].Item2);
             var fi = frm.Props.FindIndex(x => x.Item1 == "OnFailure");
             if (fi >= 0) frm.Props[fi] = ("OnFailure", "Set(varStay, false); " + frm.Props[fi].Item2);
         }
@@ -46636,7 +46929,9 @@ public sealed partial class PowerAppsYaml
     /// </summary>
     // (fix200) The ReadMode rule: "lock" (Edit with varRead, presses inside the form work) or "view" (FormMode.View, as the
     // reviewer asked: frmMain.Mode says View; the section bars' chevrons and the files' names don't take presses there).
-    bool ReadsInEdit => NintexButtons && Browse && ListForm && Pick("ReadMode", "lock") != "view";
+    // (fix215j) View is the default now (C-VOTE's reviewer, twice: frmMain.Mode should say View on a record opened to read);
+    // "lock" stays the rule's other choice.
+    bool ReadsInEdit => NintexButtons && Browse && ListForm && Pick("ReadMode", "view") == "lock";
 
     const string Reading = "(frmMain.Mode = FormMode.Edit && varRead)";
 
@@ -47164,7 +47459,7 @@ public sealed partial class PowerAppsYaml
                 if (fold)
                 {
                     foreach (var y in inner) y.Props.Add(("Visible", $"!Coalesce(varShut_{n}, false)"));
-                    if (c.Collapsed) collapsedGroups.Add(n);
+                    if (c.Collapsed) collapsedGroups.Add(n); else openGroups.Add(n);
                 }
                 var head = new Y($"hdr_{n}", Label, Props: new() { ("Text", fold ? $"If(Coalesce(varShut_{n}, false), \"▸ \", \"▾ \") & {Str(c.Title)}" : Str(c.Title)), ("Height", "36"), ("Size", "16"), ("FontWeight", "FontWeight.Semibold") }) { Height = 36 };
                 if (fold) head.Props.Add(("OnSelect", $"Set(varShut_{n}, !Coalesce(varShut_{n}, false))"));
@@ -47825,6 +48120,9 @@ public sealed partial class PowerAppsYaml
         // (no blue ring: fix182's "dotted outlines"); radio buttons, toggles and checkboxes have none to keep.
         if (input.Control is ComboBox or DropDown or DatePicker or Radio or TextInput or Toggle or CheckBox)
             Set(input, "FocusedBorderThickness", input.Control is TextInput or ComboBox or DropDown or DatePicker ? "1" : "0");
+        // (fix215j) Boxes' borders in Nintex's grey (RGBA(102, 102, 102, 1), Investigator Cases' reviewer), unless the form sets one.
+        if (form.Made.Contains("Nintex", StringComparison.OrdinalIgnoreCase) && input.Control is TextInput or ComboBox or DropDown or DatePicker && Get(input, "BorderColor") is null)
+            Set(input, "BorderColor", "RGBA(102, 102, 102, 1)");
         if (input.Control is ComboBox or DropDown or DatePicker) Set(input, "FocusedBorderColor", "Self.BorderColor");
         // (fix215) Every drop-down's arrow and every date's calendar button in the form's theme colour, white on it: the date
         // buttons had the theme (purple) and the drop-downs Power Apps' own blue, side by side on one form.
@@ -48054,7 +48352,10 @@ public sealed partial class PowerAppsYaml
         }
         // Conversion rules (a kind's other control).
         // (Nintex's yes/no is a checkbox with its label beside it, unless it's shown as a switch: fix174.)
-        if (c.Kind == NxControlKind.YesNo && (Pick("YesNo", "toggle") == "checkbox" || form.Made.Contains("Nintex", StringComparison.OrdinalIgnoreCase) && !c.Switch))
+        // (fix215h) Conversion rules › Yes/No: Toggle makes every one a switch, Check box a checkbox; As in Nintex (auto) as it was.
+        // (fix215j) Auto: a switch, as Nintex's Yes/No shows (the client's UAT, three rounds: C-VOTE's Urgent, PSS's yes/no
+        // questions converted as checkboxes); a checkbox only when the export says so or by the rule.
+        if (c.Kind == NxControlKind.YesNo && (Pick("YesNo", "auto") == "checkbox" || Pick("YesNo", "auto") == "auto" && c.CheckBoxLook && !c.Switch))
             return ("ClassicCheckBoxEdit", new($"inp_{n}", CheckBox, Props: new() { ("Default", dflt), ("Text", Str(c.Title)), ("Height", "40"), ("FocusedBorderThickness", "0"), ("BorderThickness", "0") }), $"inp_{n}.Value", 110);
         if (c.Kind == NxControlKind.MultiLine && Pick("MultiLine", "text") == "rich")
             return ("ClassicRichTextEditorEdit", new($"inp_{n}", RichText, Props: new() { ("Default", dflt), ("Height", "160") }), $"inp_{n}.HtmlText", 230);
@@ -48209,7 +48510,8 @@ public sealed partial class PowerAppsYaml
                 if (c.Kind == NxControlKind.DateTime) Note(c, "Date and time: the date picker sets the date; add hour and minute drop-downs if the time matters.");
                 return ("ClassicDateEdit", new($"inp_{n}", DatePicker, Props: new() { ("DefaultDate", dflt), ("InputTextPlaceholder", DateHint), ("Height", "40") }), $"inp_{n}.SelectedDate", 110);
             case NxControlKind.YesNo:
-                return ("ClassicToggleEdit", new($"inp_{n}", Toggle, Props: new() { ("Default", dflt), ("Height", "40") }), $"inp_{n}.Value", 110);
+                // (fix215h) Nintex's words beside the switch (Yes / No), not Power Apps' On / Off.
+                return ("ClassicToggleEdit", new($"inp_{n}", Toggle, Props: new() { ("Default", dflt), ("Height", "40"), ("TrueText", Str(c.SwitchOn ?? "Yes")), ("FalseText", Str(c.SwitchOff ?? "No")) }), $"inp_{n}.Value", 110);
             case NxControlKind.Choice when c.Buttons && !combo && c.Inline:
                 // Nintex's option buttons side by side (fix176).
                 return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? (forcedMulti.Contains(c) ? $"First(ThisItem.{col}).Value" : "Parent.Default.Value") : dflt), ("Layout", "Layout.Horizontal"), ("Height", "46"), ("RadioSize", "20") }),
@@ -48660,13 +48962,18 @@ public sealed partial class PowerAppsYaml
     /// What stops Submit, each with its message: a required answer left empty (a repeating section's: in any row), and the
     /// form's validation rules (their formula true).
     /// </summary>
+    string? missingTable;
+    string WithMissing(string formula) => missingTable is null ? formula : $"With({{missing: {missingTable}}},\n{formula}\n)";
     List<(string When, string Message)> SubmitChecks()
     {
+        missingTable = null;
         var list = new List<(string, string)>();
         var empty = new List<(string Cond, string Title)>();
         foreach (var c in Answers().Where(c => !ListForm && c.Kind is not (NxControlKind.Calculated or NxControlKind.Repeating)))
             if (Required(c) is { } r) empty.Add((NoFiles(r == "true" ? $"IsBlank({ValueOf(c)})" : $"And({r}, IsBlank({ValueOf(c)}))")!, c.Title));
         // (Only the bound card's: another card on the column is checked by its own Required, as a card bound to nothing, fix200.)
+        // (fix215j: kept. C-VOTE's reviewer asked for SubmitForm alone, but a card's Required doesn't reliably refuse an empty
+        // table of picks, so a column of several is checked here too, in one short line per column.)
         foreach (var c in Answers().Where(Owner))
             if (Required(c) is { } r) empty.Add((r == "true" ? NonePicked(c) : $"And({r}, {NonePicked(c)})", c.Title));
         // A repeating section's required field: in each row someone filled in (a row left as it was added isn't counted), and
@@ -48707,8 +49014,12 @@ public sealed partial class PowerAppsYaml
         // Only the fields left empty are named (all of them made a message too long to read).
         if (empty.Count == 1) list.Add((empty[0].Cond, "Fill in the required field: " + empty[0].Title));
         else if (empty.Count > 1)
-            list.Add((string.Join(" || ", empty.Select(x => x.Cond)),
-                "=\"Fill in the required fields: \" & Concat(Filter(Table(" + string.Join(", ", empty.Select(x => $"{{Missing: {x.Cond}, Name: {Str(x.Title)}}}")) + "), Missing), Name, \", \")"));
+        {
+            // (fix215j) Each field's check written once (C-VOTE's reviewer: the Submit formula repeated every checkbox twice):
+            // the fields left empty worked out once (With), then named.
+            missingTable = "Filter(Table(" + string.Join(", ", empty.Select(x => $"{{Missing: {x.Cond}, Name: {Str(x.Title)}}}")) + "), Missing)";
+            list.Add(("!IsEmpty(missing)", "=\"Fill in the required fields: \" & Concat(missing, Name, \", \")"));
+        }
         // An email address or a web address as Nintex checked it.
         string When(NxControl c, string check) => Shown(c) is { } sh ? (sh == "false" ? "false" : $"And({sh}, {check})") : check;   // (only while it shows, fix184)
         foreach (var c in Answers().Where(c => c.Kind is NxControlKind.Email or NxControlKind.Url))
@@ -48792,7 +49103,7 @@ public sealed partial class PowerAppsYaml
             output.Notes.Add("The workflow this form starts wasn't converted with it: Submit keeps the answers in a collection. Convert its workflow too, add the flow to the app, and call it from Submit.");
         }
         if (checks.Count > 0) sb.Append("\n)");
-        return sb.ToString();
+        return WithMissing(sb.ToString());   // (fix215j: the empty fields worked out once)
     }
 
     static string NoInput(string input) => $"The flow's input “{input}” has no control of that name on the form: the app sends it empty. Fill it in the Submit button's formula.";
