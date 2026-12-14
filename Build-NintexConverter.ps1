@@ -1695,21 +1695,24 @@ public sealed class Converter
     public static Rules Defaults() => new()
     {
         ActionChoices = new(StringComparer.OrdinalIgnoreCase) { ["email"] = "outlook", ["log"] = "compose", ["status"] = "compose", ["errors"] = "none" },
-        ControlChoices = new(StringComparer.OrdinalIgnoreCase) { ["Choice"] = "auto", ["YesNo"] = "auto", ["MultiLine"] = "text", ["Size"] = "nintex", ["SectionBorder"] = "on", ["ScreenSize"] = "fit", ["ReadMode"] = "view", ["DropClose"] = "own", ["DropChoice"] = "combobox", ["FormVariables"] = "first" },
+        ControlChoices = new(StringComparer.OrdinalIgnoreCase) { ["Choice"] = "auto", ["YesNo"] = "auto", ["MultiLine"] = "text", ["Size"] = "nintex", ["SectionBorder"] = "on", ["ScreenSize"] = "fit", ["ReadMode"] = "lock", ["DropClose"] = "own", ["DropChoice"] = "combobox", ["FormVariables"] = "first" },
         Version = RulesVersion,
     };
 
     /// <summary>(fix215j) The rules' defaults changed with fix215j (View mode to read, a combo box for a multi-choice drop-down,
     /// Yes/No as Nintex shows it): the engine's new defaults never reached the app, its saved and default rules sent the old ones
     /// (ReadMode lock, DropChoice boxes) with every conversion, so the UAT findings came back unchanged.</summary>
-    public const int RulesVersion = 2;
+    /// (fix215l: 3, read mode back to "lock": in View mode Power Apps takes no presses inside the form, so files, section bars
+    /// and Previous / Next didn't work on a record opened to read.)
+    public const int RulesVersion = 3;
 
     /// <summary>Rules saved before <see cref="RulesVersion"/>: the changed defaults put in (the old ones were never a choice anyone made on purpose: they were what the page showed).</summary>
     public static Rules Upgrade(Rules r)
     {
         if (r.Version >= RulesVersion) return r;
         var d = Defaults();
-        foreach (var k in new[] { "ReadMode", "DropChoice", "YesNo", "FormVariables" }) r.ControlChoices[k] = d.ControlChoices[k];
+        if (r.Version < 2) foreach (var k in new[] { "DropChoice", "YesNo", "FormVariables" }) r.ControlChoices[k] = d.ControlChoices[k];
+        r.ControlChoices["ReadMode"] = d.ControlChoices["ReadMode"];
         r.Version = RulesVersion;
         return r;
     }
@@ -3048,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215k";
+    public const string BuildTag = "fix215l";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -5522,7 +5525,7 @@ function pRules(m) {
     <div class="map"><span>Size</span>${sel("rSize", C.Size || "nintex", [["nintex", "As the Nintex form (Nintex's fonts and heights)"], ["standard", "Power Apps' standard sizes"]])}</div>
     <div class="map"><span>Section border</span>${sel("rSectionBorder", C.SectionBorder || "on", [["on", "A border round each section, as Nintex"], ["off", "No border (the section's title bar only)"]])}</div>
     <div class="map"><span>Screen size</span>${sel("rScreenSize", C.ScreenSize || "fit", [["fit", "Scale to fit (one tablet layout, 1366 × 768)"], ["responsive", "Responsive (fills the window; one field to a row on a phone)"]])}</div>
-    <div class="map"><span>Read mode</span>${sel("rReadMode", C.ReadMode || "view", [["view", "View mode (frmMain.Mode = View)"], ["lock", "Edit mode, fields locked (section bars and attachments respond)"]])}</div>
+    <div class="map"><span>Read mode</span>${sel("rReadMode", C.ReadMode || "lock", [["lock", "Edit mode, fields locked (files, section bars, Previous / Next work)"], ["view", "View mode (frmMain.Mode = View; nothing inside the form can be pressed)"]])}</div>
     <div class="map"><span>Choice - Multiple drop-downs</span>${sel("rDropChoice", C.DropChoice || "combobox", [["combobox", "Combo box (several picks), bound to its column"], ["boxes", "A box of checkboxes, as Nintex shows it"]])}</div>
     <div class="map"><span>Open checkbox lists close</span>${sel("rDropClose", C.DropClose || "own", [["own", "By their own box (no extra controls)"], ["outside", "On a click anywhere outside (a clear button on every card)"]])}</div>
     <div class="map"><span>Theme colour <span class="muted small">(buttons, page numbers, title bar)</span></span><span><input type="color" id="rThemeColor" value="${esc(C.ThemeColor || "#742774")}"> <label class="chk" style="display:inline-flex"><input type="checkbox" id="rThemeOn" ${C.ThemeColor ? "checked" : ""}><span>Use this colour</span></label></span></div>
@@ -46931,7 +46934,11 @@ public sealed partial class PowerAppsYaml
     // reviewer asked: frmMain.Mode says View; the section bars' chevrons and the files' names don't take presses there).
     // (fix215j) View is the default now (C-VOTE's reviewer, twice: frmMain.Mode should say View on a record opened to read);
     // "lock" stays the rule's other choice.
-    bool ReadsInEdit => NintexButtons && Browse && ListForm && Pick("ReadMode", "view") == "lock";
+    // (fix215l) Back to "lock" by default: the client's UAT of fix215k (C-VOTE, Commercial Networks) found fix193's finding
+    // again in View mode: the files' names didn't open, the section bars' chevrons didn't open, and Previous / Next didn't
+    // move, although their cards and the files' gallery are DisplayMode.Edit: a Power Apps form in View mode takes no presses
+    // inside it at all. "view" stays the rule's other choice, for a form with nothing to press.
+    bool ReadsInEdit => NintexButtons && Browse && ListForm && Pick("ReadMode", "lock") != "view";
 
     const string Reading = "(frmMain.Mode = FormMode.Edit && varRead)";
 
