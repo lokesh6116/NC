@@ -3051,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215x";
+    public const string BuildTag = "fix215z";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -35081,8 +35081,12 @@ public sealed class NacWorkflowReader
         return r.wf;
     }
 
+    /// <summary>(fix215z) The workflow uses Nintex's Salesforce connector somewhere (its actions, a connection's name).</summary>
+    bool salesforceWorkflow;
+
     void ReadAll(JsonObject root, string? fileName)
     {
+        salesforceWorkflow = root.ToJsonString().Contains("salesforce", StringComparison.OrdinalIgnoreCase);
         wf.Name = Str(root["workflowName"]) ?? Str(root["name"]) ?? Path.GetFileNameWithoutExtension(fileName ?? "") ?? "Workflow";
         if (wf.Name.Length == 0) wf.Name = "Workflow";
         wf.Description = Str(root["workflowDescription"]) ?? Str(root["description"]) ?? "";
@@ -36252,6 +36256,8 @@ public sealed class NacWorkflowReader
         foreach (var prop in Arr(node["configuration"]?["properties"]))
             foreach (var p in Arr(prop?["parameters"]))
             {
+                // (fix215z) Its connection, named for Salesforce ("Alicia Salesforce New Connection").
+                if ((Str(p?["name"]) ?? "").Contains("connection", StringComparison.OrdinalIgnoreCase) && (p?["value"]?.ToJsonString() ?? "").Contains("salesforce", StringComparison.OrdinalIgnoreCase)) return true;
                 if (!(Str(p?["name"]) ?? "").Contains("XTENSION", StringComparison.OrdinalIgnoreCase)) continue;
                 var lit = p?["value"]?["primitiveValue"]?["valueType"]?["data"]?["value"] ?? p?["value"];
                 JsonNode? obj = null;
@@ -36268,7 +36274,7 @@ public sealed class NacWorkflowReader
         "sobject", "sobjecttype", "objecttype", "object", "objectname", "table", "entity", "entityname", "recordtype", "type", "connection", "connectionid", "connectionname",
         "id", "recordid", "sobjectid", "objectid", "externalidfield", "externalid", "filter", "where", "condition", "query", "soql", "select", "fields", "orderby", "top", "limit",
         "output", "result", "results", "record", "records", "recordidoutput", "outputrecordid", "storerecordid", "storeresult", "filename", "name", "title", "filecontent", "content", "file",
-        "attachment", "attachments", "data", "parentid", "x_ntx_xtension_input", "xtensioninput", "operation", "action", "mode", "version",
+        "attachment", "attachments", "data", "parentid", "parentrecordid", "parentrecord", "files", "filestoattach", "filetoattach", "x_ntx_xtension_input", "xtensioninput", "operation", "action", "mode", "version",
     };
 
     /// <summary>
@@ -36304,7 +36310,7 @@ public sealed class NacWorkflowReader
         string? obj2 = Cfg("sobject", "sobjecttype", "objecttype", "object", "objectname", "table", "entity", "entityname") is WfText ot ? ot.Text : null;
         obj2 ??= Regex.Match(words, @"\b(account|case|contact|lead|opportunity|task|user|campaign|contract|order|product2?|asset|attachment|contentversion|note)\b") is { Success: true } om
             ? CultureInfo.InvariantCulture.TextInfo.ToTitleCase(om.Value) : null;
-        var id = Cfg("recordid", "id", "sobjectid", "objectid", "parentid");
+        var id = Cfg("recordid", "id", "sobjectid", "objectid", "parentid", "parentrecordid", "parentrecord");
         // The variables it keeps its result in.
         var outs = a.Params.Where(p => !p.Key.Equals("X_NTX_XTENSION_INPUT", StringComparison.OrdinalIgnoreCase) && !p.Key.Equals("xtensionInput", StringComparison.OrdinalIgnoreCase))
                            .Where(p => p.Value is JsonObject po && po["variable"] is not null || Regex.IsMatch(p.Key, "(output|result|store|record ?id)$", RegexOptions.IgnoreCase))
@@ -36329,7 +36335,7 @@ public sealed class NacWorkflowReader
             // Add attachments: a ContentVersion on the record (Salesforce's Files).
             op = "PostItem_V2";
             var fname = Cfg("filename", "name", "title", "attachmentname") ?? new WfText("Attachment");
-            var content = Cfg("filecontent", "content", "file", "attachment", "attachments", "data", "body", "versiondata");
+            var content = Cfg("filecontent", "content", "file", "files", "filestoattach", "filetoattach", "attachment", "attachments", "data", "body", "versiondata");
             ps.Add(("table", new WfText("ContentVersion")));
             ps.Add(("item/Title", fname));
             ps.Add(("item/PathOnClient", fname));
@@ -36490,6 +36496,12 @@ public sealed class NacWorkflowReader
             }
             throw new Unreadable($"The connector action “{a.Class}”: the tool converts Nintex's SharePoint actions; add this one by hand with the matching Power Automate connector.");
         }
+        // (fix215z) No SharePoint site, in a workflow that works with Salesforce, and an action on a "record" (Salesforce's
+        // word; SharePoint's is "item"): Salesforce's (MDT's "Add attachments to a record": "The site it works with couldn't
+        // be read").
+        if (CfgText("query.siteUrl", "siteUrl", "site", "SiteAddress") is null && salesforceWorkflow
+            && (a.Kind.Contains("record") || (a.Label + " " + a.Kind).Contains("record", StringComparison.OrdinalIgnoreCase) || a.Kind.Contains("sobject")))
+            return Salesforce(a);
         var site = CfgText("query.siteUrl", "siteUrl", "site", "SiteAddress") ?? wf.SiteUrl
                    ?? throw new Unreadable("The site it works with couldn't be read.");
         var list = CfgText("query.listName", "listName", "list", "ListTitle", "table") ?? (op.Operation.Contains("File") ? "" : throw new Unreadable("The list it works with couldn't be read."));
@@ -39925,6 +39937,10 @@ public static class NacFormReader
                             ctl.ImageWidth = wm.Groups[2].Value == "%" ? wm.Groups[1].Value + "%" : wm.Groups[1].Value.Split('.')[0];
                         else if ((lk.Contains("align") || lk.Contains("position") || lk.Contains("justify")) && sv.ToLowerInvariant() is var al && (al.Contains("left") || al.Contains("center") || al.Contains("centre") || al.Contains("right") || al is "start" or "end" or "middle"))
                             ctl.ImageAlign = al.Contains("right") || al == "end" ? "right" : al.Contains("left") || al == "start" ? "left" : "center";
+                        // (fix215y) Its place as Nintex's number (horizontal alignment 0 left, 1 centre, 2 right: NQTL's logo on
+                        // the right came out on the left).
+                        else if (ctl.ImageAlign is null && (lk.Contains("horizontalalign") || lk is "alignment" or "align" or "imagealignment" or "imagealign") && sv.Trim() is "0" or "1" or "2")
+                            ctl.ImageAlign = sv.Trim() switch { "0" => "left", "1" => "center", _ => "right" };
                     }
                     // (fix215) A width with no unit is Nintex's share of the cell (its responsive image's "100": the whole width; the
                     // PSS form's pictures came out 100 pixels wide), unless a unit setting says pixels; above 100 it can only be pixels.
@@ -40178,6 +40194,7 @@ public static class NacFormReader
                 foreach (var rule in Arr(group["rules"]).OfType<JsonObject>()) form.FormRules.Add(new NxFormRule { Name = Str(rule["name"]) ?? "rule", Enabled = false });
                 continue;   // ("false" as text too, fix184)
             }
+            var validation = (Str(group["ruleType"]) ?? Str(group["type"]) ?? Str(group["name"]) ?? "").Contains("VALIDAT", StringComparison.OrdinalIgnoreCase);
             foreach (var rule in Arr(group["rules"]).OfType<JsonObject>())
             {
                 var fr = new NxFormRule { Name = Str(rule["name"]) ?? "rule" };
@@ -40202,6 +40219,22 @@ public static class NacFormReader
                         }
                         var value = Bool(t["value"]);
                         var c = negate ? $"!({cond})" : cond;
+                        var propV = (Str(t["property"]) ?? "").ToLowerInvariant();
+                        // (fix215y) A validation rule (NQTL's Client or Request Name: special characters "isn't valid", its
+                        // message "WARNING!! DO NOT USE SPECIAL CHARACTERS"): Submit refuses it and says so, and the field's error
+                        // shows it while it holds.
+                        if (validation || propV is "valid" or "isvalid" or "invalid" or "isinvalid" or "validation" or "validationmessage" or "error" or "errormessage" or "customerror")
+                        {
+                            if (negate) continue;
+                            var msg = new[] { Str(t["message"]), Str(t["errorMessage"]), Str(t["validationMessage"]), Str(t["customErrorMessage"]), t["value"] is JsonValue mv && mv.TryGetValue<string>(out var ms) && ms is not ("true" or "false") ? ms : null,
+                                              Str(rule["validationMessage"]), Str(rule["errorMessage"]), Str(rule["message"]) }.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? $"{ctl.Title} isn't valid";
+                            msg = Plain(msg).Trim();
+                            // "valid: true" while the condition holds: it's invalid while it doesn't.
+                            var bad = propV is "valid" or "isvalid" && t["value"] is JsonValue bv && bv.TryGetValue<bool>(out var vb) && vb ? $"!({cond})" : cond;
+                            ctl.Invalid.Add((Unnot(bad), msg));
+                            fr.Targets++; fr.TargetId ??= ctl.Id;
+                            continue;
+                        }
                         var when = Unnot(value ? c : $"!({c})");
                         var prop = (Str(t["property"]) ?? "").ToLowerInvariant();
                         // Shown, read-only or required while a rule says so, else as the control is set (fix184: several
@@ -41142,6 +41175,17 @@ public static class NxListColumns
                 && f.Type == byT.Type
                 && System.Text.RegularExpressions.Regex.IsMatch(Key(Decoded(col)), @"\d$|…|\.\.\.") )
                 f = byT;
+            // (fix215y) Found by its name, but of another kind than the control (a text column "LOB" beside the choice column
+            // "LOB"; Task Type; External Impacts): the column of the same title that is of the control's kind, unless another
+            // control is bound to that one by name. (Bound to the text one, Studio typed the card as text and its radio buttons
+            // or drop-down couldn't hold the choice: "not bound", the UAT's NQTL and Work Intake.)
+            if (f is not null && !Fits(c, f.Type) && c.Kind is NxControlKind.Choice or NxControlKind.MultiChoice or NxControlKind.Person or NxControlKind.Lookup or NxControlKind.YesNo or NxControlKind.Date or NxControlKind.DateTime or NxControlKind.Number or NxControlKind.Currency)
+            {
+                var fit = new[] { Key(f.Title), Key(c.Title ?? ""), Key(Decoded(col)) }.Where(k => k.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .SelectMany(k => titleAll.TryGetValue(k, out var all) ? all : bySquash.TryGetValue(Squash(k), out var one) ? new List<Toolkit.Core.Migration.MField> { one } : new())
+                    .FirstOrDefault(x => !ReferenceEquals(x, f) && Fits(c, x.Type) && !claimedByName.Contains(x.InternalName));
+                if (fit is not null) f = fit;
+            }
             // (fix215j) Not found by name or title: the same name or title without its spaces and marks ("Submittedby", "Urgent?").
             f ??= bySquash.GetValueOrDefault(Squash(Key(Decoded(col)))) ?? bySquash.GetValueOrDefault(Squash(Key(c.Title)));
             if (f is null) { missing.Add($"{c.Title} ({c.Column})"); c.Column = null; continue; }
@@ -46087,7 +46131,10 @@ public sealed partial class PowerAppsYaml
                 var (iw, ihs, cardH) = ImageBox(c, "Parent.Width - 40", $"img_{inn}");
                 if (c.ImageHeight == 0 && c.ImageNaturalWidth == 0)
                     Note(c, "Its own size couldn't be read from the picture (sign in to SharePoint: Connect › Load the site's lists, then convert again), so it's drawn 80 high: set its Height in Studio if it should be taller.");
-                var ix = (c.ImageWidth is null && c.ImageNaturalWidth == 0) || c.ImageAlign is null or "left" ? "20" : c.ImageAlign == "right" ? $"Parent.Width - 20 - Self.Width" : "(Parent.Width - Self.Width) / 2";
+                // (fix215y) Right or centred with no size known: a logo's shape (five to one, at its height) so it sits there, not
+                // in a box the cell's width that Fit centres.
+                if (c.ImageAlign is "right" or "center" && c.ImageWidth is null && c.ImageNaturalWidth == 0 && int.TryParse(ihs, out var ihn)) iw = $"Min({ihn * 5}, Parent.Width - 40)";
+                var ix = c.ImageAlign is null or "left" ? "20" : c.ImageAlign == "right" ? $"Parent.Width - 20 - Self.Width" : "(Parent.Width - Self.Width) / 2";
                 var iprops = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", cardH) };
                 if (And(outer, Visible(c)) is { } iv) iprops.Add(("Visible", iv));
                 var url = img.StartsWith('/') && form.SiteUrl is { Length: > 0 } su ? new Uri(su).GetLeftPart(UriPartial.Authority) + img : img;
@@ -47201,6 +47248,23 @@ public sealed partial class PowerAppsYaml
 
     readonly List<string> richExpand = new();
 
+    /// <summary>(fix215y) A field's validation rule shown under it while it holds (its card's error: "WARNING!! DO NOT USE SPECIAL
+    /// CHARACTERS"), as Nintex shows its message at the field, besides Submit refusing it.</summary>
+    void ErrorTexts(Y frm)
+    {
+        Y? Find(Y y, string name) => y.Name == name ? y : y.Children.Select(ch => Find(ch, name)).FirstOrDefault(x => x is not null);
+        foreach (var c in form.Controls().Where(c => c.Invalid.Count > 0 && !rowOf.ContainsKey(c) && names.ContainsKey(c)))
+        {
+            if (Find(frm, $"err_{names[c]}") is not { } err) continue;
+            var ti = err.Props.FindIndex(p => p.Item1 == "Text");
+            if (ti < 0) continue;
+            var text = err.Props[ti].Item2;
+            foreach (var (when, message) in c.Invalid.AsEnumerable().Reverse())
+                if (Translate(when, self: c) is { } t) text = $"If({t}, {Str(message.Length > 0 ? message : $"{c.Title} isn't valid")}, {text})";
+            err.Props[ti] = ("Text", text);
+        }
+    }
+
     /// <summary>The most lookup-type columns (people, lookups) the form reads in its own query (SharePoint refuses more than 12).</summary>
     const int FormLookupCap = 10;
 
@@ -47602,6 +47666,7 @@ public sealed partial class PowerAppsYaml
                 }));
             }
         LookupThreshold(frm);
+        ErrorTexts(frm);
         int row = -1, used = 12, at = 0;
         var place = new Dictionary<string, (int Row, int At)>(StringComparer.Ordinal);
         foreach (var card in frm.Children.Where(k => k.Control == Card))
