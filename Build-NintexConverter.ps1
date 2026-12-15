@@ -3051,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215v";
+    public const string BuildTag = "fix215w";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -14317,10 +14317,11 @@ public static class FlowPackage
         ["shared_approvals"] = ("Approvals", "https://connectoricons-prod.azureedge.net/releases/v1.0.1588/1.0.1588.2938/approvals/icon.png"),
         ["shared_office365users"] = ("Office 365 Users", "https://connectoricons-prod.azureedge.net/releases/v1.0.1588/1.0.1588.2938/office365users/icon.png"),
         ["shared_teams"] = ("Microsoft Teams", "https://connectoricons-prod.azureedge.net/releases/v1.0.1657/1.0.1657.3443/teams/icon.png"),
+        ["shared_salesforce"] = ("Salesforce", "https://connectoricons-prod.azureedge.net/releases/v1.0.1657/1.0.1657.3443/salesforce/icon.png"),
     };
 
     /// <summary>Connectors Power Automate counts as premium (a Power Automate Premium licence, or the app's, to run).</summary>
-    public static bool IsPremium(string key) => key is "shared_commondataserviceforapps" or "shared_sql" or "shared_webcontents" or "shared_http" or "shared_azureblob";
+    public static bool IsPremium(string key) => key is "shared_commondataserviceforapps" or "shared_salesforce" or "shared_sql" or "shared_webcontents" or "shared_http" or "shared_azureblob";
 
     public static string ConnectorName(string key) => Connectors.TryGetValue(key, out var c) ? c.Display
         : key switch { "shared_sql" => "SQL Server", "shared_teams" => "Microsoft Teams", "shared_onedriveforbusiness" => "OneDrive for Business", "shared_commondataserviceforapps" => "Dataverse", "shared_webcontents" => "HTTP with Microsoft Entra ID",
@@ -35686,6 +35687,10 @@ public sealed class NacWorkflowReader
             // (fix215g) The connector's shape (its settings in the xtension input): SharePoint › Send an HTTP request to SharePoint.
             return a.Params.ContainsKey("X_NTX_XTENSION_INPUT") || a.Params.ContainsKey("xtensionInput") ? Connector(a) : Http(a, sharePoint: true);
 
+        // ---- (fix215w) Salesforce: the Salesforce connector, before the SharePoint connector's shapes.
+        if (k.Contains("salesforce") || a.Class.Contains("salesforce", StringComparison.OrdinalIgnoreCase) || SalesforceIn(a.Node))
+            return Salesforce(a);
+
         // ---- connectors (SharePoint first)
         if (a.Class.StartsWith("xtension", StringComparison.OrdinalIgnoreCase) || a.Params.ContainsKey("X_NTX_XTENSION_INPUT") || k.StartsWith("listitem", StringComparison.Ordinal) || k.Contains("sharepoint"))
             return Connector(a);
@@ -36032,6 +36037,25 @@ public sealed class NacWorkflowReader
             }
             if (list.Count > 0) break;
         }
+        // (fix215w) Named otherwise ("To (email addresses)", "Recipients To", "toAddresses", "Email to"): by its words.
+        if (list.Count == 0 && names.Length > 0)
+        {
+            var want = names[0].ToLowerInvariant();
+            foreach (var (key, node) in a.Params)
+            {
+                var kn = Regex.Replace(key.ToLowerInvariant(), "[^a-z]", "");
+                var hit = want switch
+                {
+                    "to" => kn.StartsWith("to") && kn.Length <= 24 && !Regex.IsMatch(kn, "^(total|token|topic|today|tooltip|tool|top|touch|tour|town)") || kn.Contains("recipient") && !kn.Contains("cc") || kn is "sendto" or "emailto" or "mailto",
+                    "cc" => (kn.StartsWith("cc") || kn.EndsWith("cc")) && !kn.Contains("bcc"),
+                    "bcc" => kn.Contains("bcc"),
+                    _ => false,
+                };
+                if (!hit || names.Any(n => n.Equals(key, StringComparison.OrdinalIgnoreCase))) continue;
+                var one = People(a with { Params = new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase) { [names[0]] = node } }, names[0]);
+                if (one.Count > 0) { list.AddRange(one); break; }
+            }
+        }
         return list;
     }
 
@@ -36209,6 +36233,164 @@ public sealed class NacWorkflowReader
         ("getattachments", "GetItemAttachments", true, false, false),
         ("addattachment", "CreateAttachment", true, false, false),
     };
+
+    /// <summary>(fix215w) An action of Nintex's Salesforce connector (its class, or its settings, name Salesforce).</summary>
+    static bool SalesforceIn(JsonObject node)
+    {
+        // Its class, its settings (not the values it writes: an item titled "Salesforce case" is no Salesforce action), and its
+        // connector's input: the names of its settings and its schema.
+        var copy = node.DeepClone().AsObject();
+        copy.Remove("children");
+        if (copy["configuration"] is JsonObject cfg) cfg.Remove("properties");
+        if (copy.ToJsonString().Contains("salesforce", StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (var prop in Arr(node["configuration"]?["properties"]))
+            foreach (var p in Arr(prop?["parameters"]))
+            {
+                if (!(Str(p?["name"]) ?? "").Contains("XTENSION", StringComparison.OrdinalIgnoreCase)) continue;
+                var lit = p?["value"]?["primitiveValue"]?["valueType"]?["data"]?["value"] ?? p?["value"];
+                JsonNode? obj = null;
+                if (lit is JsonValue lv && lv.TryGetValue<string>(out var str) && str.TrimStart().StartsWith('{')) try { obj = NxJson.Parse(str); } catch (JsonException) { }
+                else obj = lit;
+                if (obj?["schema"]?.ToJsonString().Contains("salesforce", StringComparison.OrdinalIgnoreCase) == true) return true;
+                if (obj?["value"] is JsonObject vals && vals.Any(kv => kv.Key.Contains("salesforce", StringComparison.OrdinalIgnoreCase))) return true;
+            }
+        return false;
+    }
+
+    static readonly HashSet<string> SfMeta = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sobject", "sobjecttype", "objecttype", "object", "objectname", "table", "entity", "entityname", "recordtype", "type", "connection", "connectionid", "connectionname",
+        "id", "recordid", "sobjectid", "objectid", "externalidfield", "externalid", "filter", "where", "condition", "query", "soql", "select", "fields", "orderby", "top", "limit",
+        "output", "result", "results", "record", "records", "recordidoutput", "outputrecordid", "storerecordid", "storeresult", "filename", "name", "title", "filecontent", "content", "file",
+        "attachment", "attachments", "data", "parentid", "x_ntx_xtension_input", "xtensioninput", "operation", "action", "mode", "version",
+    };
+
+    /// <summary>
+    /// (fix215w) Nintex's Salesforce actions as the Salesforce connector's (premium): Create record (PostItem_V2), Get record
+    /// (GetItem_V2) or Get records (GetItems, its filter), Update record (V3) (PatchItem_V3), Delete record (DeleteItem),
+    /// Upsert by external ID (PatchItemByExternalIdV2), Execute a SOQL query, and Add attachments as a ContentVersion created
+    /// on the record. The object, the record and each field's value are read from the action; the variables it kept its
+    /// result in get the record's Id (a create), the record (a get) or the records (a query).
+    /// </summary>
+    WfStep Salesforce(Act a)
+    {
+        var cfg = new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase);
+        JsonArray? fvs = null;
+        if (a.Params.TryGetValue("X_NTX_XTENSION_INPUT", out var raw) || a.Params.TryGetValue("xtensionInput", out raw))
+        {
+            var prim = raw?["primitiveValue"];
+            fvs = prim?["formatValues"] as JsonArray;
+            var lit = prim?["valueType"]?["data"]?["value"] ?? raw;
+            var obj = lit is JsonValue lv && lv.TryGetValue<string>(out var str) ? (str.TrimStart().StartsWith('{') ? NxJson.Parse(str) : null) : lit;
+            if (obj?["value"] is JsonObject values) foreach (var (key, v) in values) cfg[key] = v;
+            else if (obj is JsonObject oo) foreach (var (key, v) in oo) cfg[key] = v;
+        }
+        foreach (var (key, v) in a.Params) if (!key.Equals("X_NTX_XTENSION_INPUT", StringComparison.OrdinalIgnoreCase) && !key.Equals("xtensionInput", StringComparison.OrdinalIgnoreCase)) cfg.TryAdd(key, v);
+        static string Last(string key) => key.Split('.', '/').Last().Trim('[', ']', '\'', '"', ' ');
+        WfValue? Cfg(params string[] names)
+        {
+            foreach (var n in names)
+                foreach (var (key, v) in cfg)
+                    if (Regex.Replace(Last(key), "[^A-Za-z0-9]", "").Equals(n, StringComparison.OrdinalIgnoreCase) && SdkValue(v, fvs) is { } got && got is not WfText { Text: "" }) return got;
+            return null;
+        }
+        var words = (a.Kind + " " + a.Label + " " + a.Class).ToLowerInvariant();
+        string? obj2 = Cfg("sobject", "sobjecttype", "objecttype", "object", "objectname", "table", "entity", "entityname") is WfText ot ? ot.Text : null;
+        obj2 ??= Regex.Match(words, @"\b(account|case|contact|lead|opportunity|task|user|campaign|contract|order|product2?|asset|attachment|contentversion|note)\b") is { Success: true } om
+            ? CultureInfo.InvariantCulture.TextInfo.ToTitleCase(om.Value) : null;
+        var id = Cfg("recordid", "id", "sobjectid", "objectid", "parentid");
+        // The variables it keeps its result in.
+        var outs = a.Params.Where(p => !p.Key.Equals("X_NTX_XTENSION_INPUT", StringComparison.OrdinalIgnoreCase) && !p.Key.Equals("xtensionInput", StringComparison.OrdinalIgnoreCase))
+                           .Where(p => p.Value is JsonObject po && po["variable"] is not null || Regex.IsMatch(p.Key, "(output|result|store|record ?id)$", RegexOptions.IgnoreCase))
+                           .Select(p => (p.Key, Var: VarRef(p.Value))).Where(x => x.Var is not null).ToList();
+        foreach (var (_, ov) in outs) if (!varTypes.ContainsKey(ov!) && !inputs.Contains(ov!)) wf.Declare(ov!, WfType.String);
+        var fields = new List<(string, WfValue)>();
+        var outKeys = outs.Select(o => o.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, v) in cfg)
+        {
+            var f = Last(key);
+            if (outKeys.Contains(key) || SfMeta.Contains(Regex.Replace(f, "[^A-Za-z0-9_]", "")) || f.Length == 0 || !Regex.IsMatch(f, @"^[A-Za-z][A-Za-z0-9_]*$")) continue;
+            if (v is JsonObject { Count: 0 } || SdkValue(v, fvs) is not { } fv || fv is WfText { Text: "" }) continue;
+            if (fields.Any(x => x.Item1.Equals(f, StringComparison.OrdinalIgnoreCase))) continue;
+            fields.Add((f, fv));
+        }
+        var ps = new List<(string, WfValue)>();
+        string op;
+        var resultPath = (string?)null;
+        var note = $"Salesforce ({obj2 ?? "its object"}): check the object and the field names in the Salesforce connector's action (they're its API names), and create a Salesforce connection when you import.";
+        if (words.Contains("attach") || words.Contains("file") && !words.Contains("record"))
+        {
+            // Add attachments: a ContentVersion on the record (Salesforce's Files).
+            op = "PostItem_V2";
+            var fname = Cfg("filename", "name", "title", "attachmentname") ?? new WfText("Attachment");
+            var content = Cfg("filecontent", "content", "file", "attachment", "attachments", "data", "body", "versiondata");
+            ps.Add(("table", new WfText("ContentVersion")));
+            ps.Add(("item/Title", fname));
+            ps.Add(("item/PathOnClient", fname));
+            if (content is not null) ps.Add(("item/VersionData", content));
+            if (id is not null) ps.Add(("item/FirstPublishLocationId", id));
+            resultPath = "Id";
+            note = "Salesforce: the file is added to the record as a ContentVersion (Files) with Create record, its VersionData the file's content (base64)" + (content is null ? " — set VersionData to the file's content by hand (it couldn't be read)" : "") + (id is null ? "; set FirstPublishLocationId to the record's Id" : "") + ". Create a Salesforce connection when you import.";
+        }
+        else if (words.Contains("soql") || words.Contains("query") && Cfg("query", "soql") is not null)
+        {
+            op = "ExecuteSoqlQuery";
+            ps.Add(("query/query", Cfg("query", "soql") ?? new WfText("")));
+            resultPath = "records";
+        }
+        else if (words.Contains("upsert"))
+        {
+            op = "PatchItemByExternalIdV2";
+            ps.Add(("table", new WfText(obj2 ?? "")));
+            ps.Add(("externalIdField", Cfg("externalidfield") ?? new WfText("")));
+            ps.Add(("externalId", Cfg("externalid") ?? id ?? new WfText("")));
+            ps.AddRange(fields.Select(x => ($"item/{x.Item1}", x.Item2)));
+            resultPath = "Id";
+        }
+        else if (words.Contains("delete") || words.Contains("remove"))
+        {
+            op = "DeleteItem";
+            ps.Add(("table", new WfText(obj2 ?? "")));
+            ps.Add(("id", id ?? throw new Unreadable("The Salesforce record it deletes couldn't be read.")));
+        }
+        else if (words.Contains("update") || words.Contains("edit") || words.Contains("modify"))
+        {
+            op = "PatchItem_V3";
+            ps.Add(("table", new WfText(obj2 ?? "")));
+            ps.Add(("id", id ?? throw new Unreadable("The Salesforce record it updates couldn't be read.")));
+            ps.AddRange(fields.Select(x => ($"item/{x.Item1}", x.Item2)));
+        }
+        else if (words.Contains("create") || words.Contains("insert") || words.Contains("new") || words.Contains("add"))
+        {
+            op = "PostItem_V2";
+            ps.Add(("table", new WfText(obj2 ?? "")));
+            ps.AddRange(fields.Select(x => ($"item/{x.Item1}", x.Item2)));
+            resultPath = "Id";
+        }
+        else
+        {
+            // Retrieve / get / find / search: by its Id, else by its filter (Get records, the first).
+            ps.Add(("table", new WfText(obj2 ?? "")));
+            if (id is not null && Cfg("filter", "where", "condition") is null)
+            {
+                op = "GetItem_V2";
+                ps.Add(("id", id));
+            }
+            else
+            {
+                op = "GetItems";
+                var filter = Cfg("filter", "where", "condition");
+                if (filter is null && fields.Count > 0)
+                    filter = new WfConcat(fields.SelectMany((x, i) => new WfValue[] { new WfText((i > 0 ? " and " : "") + x.Item1 + " eq '"), x.Item2, new WfText("'") }).ToList());
+                if (filter is not null) ps.Add(("$filter", filter));
+                ps.Add(("$top", new WfNumber(1)));
+                resultPath = "value";
+            }
+        }
+        if (obj2 is null && op is not "ExecuteSoqlQuery") note = "Salesforce: the object it works on couldn't be read: choose it (Object Type) in the Salesforce connector's action. " + note;
+        var outputs = outs.Select(o => (o.Var!, (string?)(Regex.IsMatch(o.Var!, "id$", RegexOptions.IgnoreCase) && op is "PostItem_V2" or "PatchItemByExternalIdV2" ? "Id" : resultPath is "value" ? null : resultPath is "Id" ? "Id" : null))).ToList();
+        return new WfConnector("shared_salesforce", op, ps, outputs) { Premium = true, Note = note };
+    }
 
     WfStep Connector(Act a)
     {
@@ -39205,8 +39387,98 @@ public static class NacFormReader
         }
     }
 
+    static readonly Regex ResKey = new(@"_?[A-Za-z0-9-]+\.FORMDESIGNER_[A-Z0-9_]+", RegexOptions.Compiled);
+
+    /// <summary>
+    /// (fix215w) Automation Cloud's start forms keep their words as resource names ("_a51072….FORMDESIGNER_CONTROL_PROP_TITLE",
+    /// "actionpanel1.FORMDESIGNER_ACTIONPANEL_SUBMIT_TEXT_TITLE"), the words themselves in a table of translations kept with the
+    /// form or its workflow (by name, or as {key, value} entries, in a language's own set: English, else the default, first).
+    /// Each resource name is put back to its words wherever it is in the form; one with no words in the export takes its
+    /// control's variable's name (a title), Submit / Cancel (the buttons), or nothing (help text, a placeholder, a tooltip).
+    /// </summary>
+    public static void Localize(JsonObject form, JsonNode? context = null)
+    {
+        var words = new Dictionary<string, (string Text, bool Pref)>(StringComparer.OrdinalIgnoreCase);
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static string Norm(string k) => k.Trim().TrimStart('_');
+        void Add(string k, string v, bool pref)
+        {
+            var key = Norm(k);
+            if (ResKey.IsMatch(v) && ResKey.Match(v).Length == v.Trim().Length) return;
+            if (!words.TryGetValue(key, out var had) || pref && !had.Pref) words[key] = (v, pref);
+        }
+        void Collect(JsonNode? n, bool pref, int depth)
+        {
+            if (n is null || depth > 40) return;
+            if (n is JsonArray a) { foreach (var x in a) Collect(x, pref, depth + 1); return; }
+            if (n is JsonValue jv && jv.TryGetValue<string>(out var js))
+            {
+                var t = js.TrimStart();
+                if ((t.StartsWith('{') || t.StartsWith('[')) && t.Contains("FORMDESIGNER", StringComparison.Ordinal))
+                    try { Collect(NxJson.Parse(t), pref, depth + 1); } catch (JsonException) { }
+                return;
+            }
+            if (n is not JsonObject o) return;
+            // An entry {key: "<name>", value: "<words>"} (or id/name with text/translation).
+            var ek = Str(o["key"]) ?? Str(o["resourceKey"]) ?? Str(o["id"]) ?? Str(o["name"]);
+            var ev = Str(o["value"]) ?? Str(o["text"]) ?? Str(o["translation"]) ?? Str(o["translatedText"]);
+            if (ek is not null && ev is not null && ResKey.IsMatch(ek)) Add(ek, ev, pref);
+            // A variable: its ID and name (a title with no words takes its variable's name).
+            if ((Str(o["id"]) ?? Str(o["variableId"])) is { Length: > 0 } vid && (Str(o["displayName"]) ?? Str(o["name"]) ?? Str(o["label"])) is { Length: > 0 } vn && !ResKey.IsMatch(vn))
+                names.TryAdd(vid, vn);
+            foreach (var (k, v) in o)
+            {
+                if (v is JsonValue kv && kv.TryGetValue<string>(out var vs) && ResKey.IsMatch(k) && ResKey.Match(k).Length == k.Trim().Length) { Add(k, vs, pref); continue; }
+                var lang = Regex.IsMatch(k, "^(en|en[-_][a-z]{2}|english|default|invariant|neutral)$", RegexOptions.IgnoreCase);
+                Collect(v, pref || lang, depth + 1);
+            }
+        }
+        Collect(context, false, 0);
+        if (!ReferenceEquals(context, form)) Collect(form, false, 0);
+
+        static string Human(string v) => Regex.IsMatch(v, "^(se|in|out|so|c)_", RegexOptions.IgnoreCase) || v.Contains('_')
+            ? CultureInfo.InvariantCulture.TextInfo.ToTitleCase(Regex.Replace(Regex.Replace(v, "^(se|in|out|so|c)_", "", RegexOptions.IgnoreCase), "[_]+", " ").Trim())
+            : v;
+        string Fallback(string key, JsonObject? owner)
+        {
+            var kind = key[(key.IndexOf(".FORMDESIGNER_", StringComparison.Ordinal) + 14)..];
+            if (kind.Contains("SUBMIT")) return "Submit";
+            if (kind.Contains("CANCEL")) return "Cancel";
+            if (kind.Contains("NEXT")) return "Next";
+            if (kind.Contains("PREVIOUS") || kind.Contains("BACK")) return "Previous";
+            if (kind.EndsWith("TITLE") && !kind.Contains("TEXT_TITLE") || kind.Contains("LABEL"))
+            {
+                var p = owner?["properties"] as JsonObject ?? owner;
+                foreach (var id in new[] { Str(p?["connectedVariableId"]), Str(p?["variableId"]), Str(owner?["connectedVariableId"]) })
+                    if (id is { Length: > 0 } && (names.TryGetValue(id, out var nm) ? nm : id) is var got && !Regex.IsMatch(got, "^[0-9a-f-]{20,}$", RegexOptions.IgnoreCase)) return Human(got);
+                if (Str(p?["name"]) is { Length: > 0 } pn && !ResKey.IsMatch(pn) && !Regex.IsMatch(pn, @"^[A-Za-z]+\d+$")) return Human(pn);
+            }
+            return "";
+        }
+        string Fix(string text, JsonObject? owner) => ResKey.Replace(text, m => words.TryGetValue(Norm(m.Value), out var w) ? w.Text : Fallback(m.Value, owner));
+        void Walk(JsonNode? n, JsonObject? owner, int depth)
+        {
+            if (n is null || depth > 60) return;
+            if (n is JsonArray a)
+            {
+                for (var i = 0; i < a.Count; i++)
+                    if (a[i] is JsonValue av && av.TryGetValue<string>(out var s) && s.Contains(".FORMDESIGNER_", StringComparison.Ordinal)) a[i] = Fix(s, owner);
+                    else Walk(a[i], owner, depth + 1);
+                return;
+            }
+            if (n is not JsonObject o) return;
+            var own = o["properties"] is JsonObject || o["widget"] is not null ? o : owner;
+            foreach (var k in o.Select(x => x.Key).ToList())
+                if (o[k] is JsonValue v && v.TryGetValue<string>(out var s) && s.Contains(".FORMDESIGNER_", StringComparison.Ordinal)) o[k] = Fix(s, own);
+                else Walk(o[k], own, depth + 1);
+        }
+        Walk(form, null, 0);
+    }
+
     static NxForm ReadForm(JsonObject root, string? fileName)
     {
+        // (fix215w) Resource names (Automation Cloud's start forms) put back to their words.
+        if (root.ToJsonString().Contains(".FORMDESIGNER_", StringComparison.Ordinal)) Localize(root, root);
         var form = new NxForm { Made = "Nintex Forms (Automation Cloud)" };
         templates.Clear();
         // Form variables (a name for a formula, e.g. a repeating section's total): written out where rules and labels use them.
@@ -39218,7 +39490,8 @@ public static class NacFormReader
                 // (By its ID too: a rule names a variable by variableId, fix184.)
                 foreach (var key in new[] { Str(v["id"]), Str(v["variableId"]), Str(v["name"]) }) if (key is { Length: > 0 } && !vars.ContainsKey(key)) vars[key] = vf;
             }
-        form.Name = Str(root["name"]) is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(fileName ?? "Form");
+        form.Name = Str(root["name"]) is { Length: > 0 } n && !Regex.IsMatch(n.Trim(), "^(design|form|start ?form|default)$", RegexOptions.IgnoreCase) ? n
+            : Path.GetFileNameWithoutExtension(fileName ?? "") is { Length: > 0 } fnm ? fnm : Str(root["name"]) is { Length: > 0 } n2 ? n2 : "Form";
         var pages = Arr(root["pageSettings"]?["pages"]).OfType<JsonObject>().Select(p => new NxPage { Name = Str(p["name"]) ?? "page_default", Title = Str(p["title"]) ?? "Page" }).ToList();
         if (pages.Count == 0) pages.Add(new NxPage { Name = "page_default", Title = form.Name });
         form.VerticalPages = VerticalPages(root);
@@ -42631,6 +42904,7 @@ public static class NxPackages
 
     public static void Add(NxInventory inv, string fileName, byte[] bytes)
     {
+        if (ListColumns(inv, fileName, bytes)) return;
         Read(inv, fileName, bytes, fileName, 0);
     }
 
@@ -42639,22 +42913,11 @@ public static class NxPackages
     /// TypeAsString, Choices…}]}), given with the exports: the forms of that list are bound to its real columns, with their
     /// real types (fix178: a column named otherwise in the export, or of another type, was a formula error in Studio).
     /// </summary>
-    /// <summary>A file's text in the encoding it was saved in: UTF-16 (PowerShell 5's Out-File, with or without its mark) as
-    /// well as UTF-8 (fix195: a UTF-16 columns file was ignored).</summary>
-    internal static string Decode(byte[] b)
-    {
-        if (b.Length >= 2 && b[0] == 0xFF && b[1] == 0xFE) return Encoding.Unicode.GetString(b, 2, b.Length - 2);
-        if (b.Length >= 2 && b[0] == 0xFE && b[1] == 0xFF) return Encoding.BigEndianUnicode.GetString(b, 2, b.Length - 2);
-        if (b.Length >= 4 && b[1] == 0 && b[3] == 0 && b[0] != 0) return Encoding.Unicode.GetString(b);
-        if (b.Length >= 4 && b[0] == 0 && b[2] == 0 && b[1] != 0) return Encoding.BigEndianUnicode.GetString(b);
-        return Encoding.UTF8.GetString(b);
-    }
-
     static bool ListColumns(NxInventory inv, string fileName, byte[] bytes)
     {
         if (!fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || bytes.Length > 20_000_000) return false;
         JsonNode? root;
-        try { root = JsonNode.Parse(Decode(bytes).TrimStart('\uFEFF')); } catch (JsonException) { return false; }
+        try { root = JsonNode.Parse(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF')); } catch (JsonException) { return false; }
         if (root is not JsonObject o || o["fields"] is not JsonArray fields || (o["list"] ?? o["List"] ?? o["listTitle"]) is not JsonValue lv || o["rows"] is not null) return false;
         var list = lv.ToString();
         var cols = new List<Toolkit.Core.Migration.MField>();
@@ -42671,14 +42934,9 @@ public static class NxPackages
                 Type = (S(f["TypeAsString"]) ?? S(f["Type"]) ?? S(f["type"]) ?? "") is "Note" && (f["RichText"] ?? f["richText"]) is JsonValue rt && rt.TryGetValue<bool>(out var rich) && rich ? "NoteRich" : S(f["TypeAsString"]) ?? S(f["Type"]) ?? S(f["type"]) ?? "",
                 Choices = choices,
                 Required = (f["Required"] ?? f["required"]) is JsonValue rq && rq.TryGetValue<bool>(out var r) && r,
-                ReadOnly = (f["ReadOnlyField"] ?? f["readOnlyField"] ?? f["ReadOnly"]) is JsonValue ro && ro.TryGetValue<bool>(out var rob) && rob,
             });
         }
         if (cols.Count == 0) return false;
-        // (fix204) Two columns files for lists of one title (e.g. "Requests" on two sites): said, not silently replaced (the
-        // first site's forms were bound to the second's columns, and their own columns went unsaved).
-        if (inv.ListColumns.TryGetValue(list, out var had) && !had.Select(c => c.InternalName).OrderBy(x => x).SequenceEqual(cols.Select(c => c.InternalName).OrderBy(x => x), StringComparer.OrdinalIgnoreCase))
-            inv.Notes.Add($"{fileName}: another columns file was given for a list called “{list}” with other columns; this one is used for every “{list}” form here. Convert each site's forms in a package of their own, with that site's columns file.");
         inv.ListColumns[list] = cols;
         inv.Notes.Add($"{fileName}: the columns of the list “{list}” ({cols.Count}), to bind its forms to.");
         return true;
@@ -42691,9 +42949,7 @@ public static class NxPackages
     public static void Add(NxInventory inv, string fileName, byte[] bytes, Action<NxInventory>? afterEach)
     {
         AfterEach = afterEach;
-        // One file that can't be read is said, never the end of the batch (fix195: an HTTP 500 for every file).
         try { Read(inv, fileName, bytes, fileName, 0); }
-        catch (Exception x) when (x is InvalidOperationException or JsonException or FormatException or ArgumentException or InvalidDataException or IOException) { inv.Notes.Add($"{fileName}: it couldn't be read ({x.Message})."); }
         finally { AfterEach = null; }
     }
 
@@ -42701,9 +42957,6 @@ public static class NxPackages
 
     static void Read(NxInventory inv, string name, byte[] bytes, string from, int depth)
     {
-        // A list's columns file (Export-ListColumns.ps1), on its own, in a zip or uploaded with the others (fix184: only a
-        // file given on its own was read).
-        if (ListColumns(inv, name, bytes)) return;
         if (bytes.Length >= 4 && bytes[0] == 'P' && bytes[1] == 'K')
         {
             if (depth >= MaxDepth) { inv.Notes.Add($"{from}: zips nested too deep, not opened."); return; }
@@ -42738,15 +42991,12 @@ public static class NxPackages
                 {
                 foreach (var e in zip.Entries.Where(e => e.Length > 0 && !e.FullName.EndsWith('/') && e != manifest))
                 {
-                    if (e.IsEncrypted) { inv.Notes.Add($"{from} › {e.FullName}: it's protected by a password, which the tool can't open: unzip it yourself and add its files."); continue; }   // (fix195: said to be damaged)
                     if (e.Length > MaxEntry || Bomb(e)) { skipped.Add(e.FullName); continue; }
                     if ((_unpacked += e.Length) > MaxUnpacked) { inv.Notes.Add($"{from}: it unpacks to more than 8 GB, so the rest of it wasn't read (add its files in parts)."); break; }
                     var parts = e.FullName.Replace('\\', '/').Split('/');
                     var hint = parts.Length >= 2 && names.TryGetValue(parts[^2], out var n1) ? n1 : names.Count == 1 && e.Name.Equals("design.json", StringComparison.OrdinalIgnoreCase) ? names.Values.First() : e.Name;
                     var before = inv.Items.Count;
-                    // One damaged entry doesn't lose the rest of the zip (fix195: one bad entry emptied it).
-                    try { Read(inv, hint, Bytes(e), $"{from} › {e.FullName}", depth + 1); }
-                    catch (Exception x) when (x is InvalidDataException or NotSupportedException or IOException) { inv.Notes.Add($"{from} › {e.FullName}: it couldn't be unpacked (damaged, or packed in a way zips seldom are: {x.Message}). Add it on its own."); }
+                    Read(inv, hint, Bytes(e), $"{from} › {e.FullName}", depth + 1);
                     seen += inv.Items.Count - before;
                     if (depth == 0) AfterEach?.Invoke(inv);
                 }
@@ -42759,8 +43009,7 @@ public static class NxPackages
             return;
         }
         var s = Text(bytes).TrimStart();
-        // (fix204: also a .json that starts with a comment, which the parser allows.)
-        if (s.StartsWith('{') || s.StartsWith('[') || (s.StartsWith("//", StringComparison.Ordinal) || s.StartsWith("/*", StringComparison.Ordinal)) && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        if (s.StartsWith('{') || s.StartsWith('['))
         {
             JsonNode? root;
             try { root = NxJson.Parse(s); }
@@ -42825,13 +43074,17 @@ public static class NxPackages
         item.Owner = Str(o["author"]?["name"]) ?? Str(o["createdBy"]?["name"]) ?? Str(o["owner"]) ?? Str(o["authorName"]);
         if (DateTimeOffset.TryParse(Str(o["lastModified"]) ?? Str(o["modified"]) ?? Str(o["lastPublished"]) ?? "", out var mod)) item.Modified = mod;
         foreach (var t in o["tags"] as JsonArray ?? new JsonArray()) if ((Str(t?["name"]) ?? Str(t)) is { Length: > 0 } tag) item.Tags.Add(tag);
-        inv.Add(item, o.ToJsonString(NxJson.Write));
+        inv.Add(item, o.ToJsonString());
         // Its start form, kept in the design (the start event's formDefinition): a form of its own, starting this workflow.
         var n = 0;
         foreach (var f in Forms(o))
         {
             n++;
-            if (f["name"] is null) f["name"] = def.Name + (n > 1 ? $" form {n}" : " form");
+            // (fix215w) Its own name when it has one: "design" (the start form's internal name) is the workflow's.
+            if (f["name"] is null || Str(f["name"]) is { } fn && System.Text.RegularExpressions.Regex.IsMatch(fn.Trim(), "^(design|form|start ?form|startform|default|)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                f["name"] = def.Name + (n > 1 ? $" form {n}" : "");
+            // (fix215w) Its words, kept by resource name in the workflow's translations: put back first.
+            NacFormReader.Localize(f, o);
             AddNacForm(inv, f, def.Name, from + (n > 1 ? $" › form {n}" : " › form"), source, starts: def.SourceId ?? item.Key);
         }
     }
@@ -42890,8 +43143,8 @@ public static class NxPackages
         inv.Add(new NxItem
         {
             Key = (source == NxSource.Package ? "pkg:" : "nacform:") + from, Kind = NxKind.Form, Name = form.Name, Made = form.Made, Source = source, From = from,
-            List = form.List, ListId = form.List is null ? form.ListId : null, SiteUrl = form.SiteUrl, Size = form.Controls().Count(), Starts = starts ?? form.Workflow, NintexId = Str(o["id"]), Problem = form.NotReadable,
-        }, o.ToJsonString(NxJson.Write));
+            List = form.List, SiteUrl = form.SiteUrl, Size = form.Controls().Count(), Starts = starts ?? form.Workflow, NintexId = Str(o["id"]), Problem = form.NotReadable,
+        }, o.ToJsonString());
     }
 
     public static void AddWorkflowXml(NxInventory inv, string name, string xml, string from, string? made, NxSource source = NxSource.Package, string? site = null, string? list = null, string? key = null)
@@ -42937,7 +43190,6 @@ public static class NxPackages
                 WfForEach x => x.Body,
                 WfGroup x => x.Steps,
                 WfStages x => x.Stages.SelectMany(st => st.Steps),
-                WfTry x => x.Try.Concat(x.Catch).Concat(x.Finally),   // (fix198: try/catch's steps counted and checked too)
                 _ => Array.Empty<WfStep>(),
             };
             foreach (var i in Walk(inner)) yield return i;
@@ -42959,9 +43211,6 @@ public static class NxPackages
     {
         if (b.Length >= 2 && b[0] == 0xFF && b[1] == 0xFE) return Encoding.Unicode.GetString(b, 2, b.Length - 2);
         if (b.Length >= 2 && b[0] == 0xFE && b[1] == 0xFF) return Encoding.BigEndianUnicode.GetString(b, 2, b.Length - 2);
-        // (fix204) UTF-16 without its mark ("<\0?\0x\0…" or "{\0"): as Decode reads columns files.
-        if (b.Length >= 4 && b[1] == 0 && b[3] == 0 && b[0] != 0) return Encoding.Unicode.GetString(b);
-        if (b.Length >= 4 && b[0] == 0 && b[2] == 0 && b[1] != 0) return Encoding.BigEndianUnicode.GetString(b);
         // UTF-8 when the bytes are valid UTF-8; otherwise the Western Windows code page that older exports (FileMaker,
         // Access, CSV from Excel) are written in, so "café" doesn't come out as "caf�".
         string s;
@@ -42993,8 +43242,7 @@ public static class NxJson
     // (fix198: node options given, as each node read otherwise walks up its parents: deep exports were slow to read.)
     public static JsonNode? Parse(string json) => JsonNode.Parse(json, new JsonNodeOptions(), Options);
 
-    /// <summary>Written back as deep as it was read (fix195: a form nested 200 levels failed the whole batch: the writer's
-    /// default depth is 64).</summary>
+    /// <summary>Written back as deep as it was read (fix195: the writer's default depth is 64).</summary>
     public static readonly System.Text.Json.JsonSerializerOptions Write = new() { MaxDepth = 4096 };
 }
 '@
