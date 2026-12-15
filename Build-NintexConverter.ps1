@@ -3051,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215w";
+    public const string BuildTag = "fix215x";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -35423,6 +35423,12 @@ public sealed class NacWorkflowReader
         var cfg = node["configuration"] as JsonObject ?? new JsonObject();
         var cls = Str(cfg["serverInfo"]?["className"]) ?? Str(node["className"]) ?? Str(node["type"]) ?? "";
         if (cls == "#RootActivity") return new WfGroup("", Steps(Arr(node["children"])));
+        // (fix215w) A part of an action with no class of its own and actions in it (a loop's body, a branch named "Yes"):
+        // its actions, in order (MDT's Loop for each: "Yes: The Nintex action “” isn't one the tool converts yet", its
+        // "Add attachments to a record" inside it lost).
+        if (cls.Length == 0 && (node["children"] is JsonArray { Count: > 0 } || node["actions"] is JsonArray { Count: > 0 }))
+            return new WfGroup("", Steps(Arr(node["children"]).Concat(Arr(node["actions"]))));
+        if (cls.Length == 0 && node["children"] is JsonArray { Count: 0 } && cfg.Count == 0) return null;
         var label = Str(cfg["name"]) ?? Str(node["name"]) ?? Str(cfg["displayName"]) ?? cls;
         // The start, written as an action (some exports): it's the flow's trigger, not a step.
         if ((Str(node["actionType"]) ?? "").Equals("trigger", StringComparison.OrdinalIgnoreCase)) return null;
@@ -36845,10 +36851,27 @@ public sealed class NacWorkflowReader
             return new WfExpr(e, WfType.String);
         }
         if (name.StartsWith("ctx_", StringComparison.OrdinalIgnoreCase) || name.StartsWith("context", StringComparison.OrdinalIgnoreCase))
-            return ContextValue(name) ?? new WfUnknown($"The workflow context “{name}”.");
+            return ContextValue(name) ?? UserContext(name, segs) ?? new WfUnknown($"The workflow context “{name}”.");
         WfValue v = inputs.Contains(name) ? new WfParam(name) : new WfVar(name);
         if (!inputs.Contains(name) && !varTypes.ContainsKey(name)) wf.Declare(name, WfType.String);
         return segs.Count == 0 ? v : new WfPath(v, string.Join("/", segs));
+    }
+
+    /// <summary>
+    /// (fix215w) The person who started it (Automation Cloud's ctx_user, its email, name or ID): the person the flow's start
+    /// (Power Apps, a form) names in its headers (x-ms-user-email, x-ms-user-name, x-ms-user-id).
+    /// </summary>
+    static WfValue? UserContext(string name, List<string> segs)
+    {
+        var who = Regex.Replace(name.ToLowerInvariant(), "^(ctx_|context_?|workflowcontext_?)", "").Replace("_", "");
+        if (who is not ("user" or "currentuser" or "startedby" or "submitter" or "requester" or "requestor" or "initiatoruser" or "formsubmitter")) return null;
+        var part = segs.LastOrDefault()?.ToLowerInvariant() ?? "email";
+        return part switch
+        {
+            "name" or "displayname" or "fullname" or "title" => new WfExpr("triggerOutputs()?['headers']?['x-ms-user-name']"),
+            "id" or "userid" or "objectid" => new WfExpr("triggerOutputs()?['headers']?['x-ms-user-id']"),
+            _ => new WfExpr("triggerOutputs()?['headers']?['x-ms-user-email']"),
+        };
     }
 
     static WfValue? ContextValue(string name) => Regex.Replace(name.ToLowerInvariant(), "^(ctx_|context_?|workflowcontext_?)", "").Replace("_", "") switch
@@ -38997,6 +39020,10 @@ public static class NxEdits
                 // formulas that show a coloured dot): they work as they are after the move, so nothing to answer.
                 if (h == "images.quickbase.com" || h.EndsWith(".gstatic.com") || h == "fonts.googleapis.com" || h.StartsWith("cdn", StringComparison.Ordinal)
                     || Regex.IsMatch(u.AbsolutePath, @"\.(png|gif|jpe?g|svg|ico|bmp|webp|css|js|woff2?|ttf)$", RegexOptions.IgnoreCase)) continue;
+                // (fix215w) Only a SharePoint site: its host (*.sharepoint.com, *.sharepoint.us…), or an on-premises one by its
+                // paths (/sites/, /teams/, /personal/, /_layouts/, /_api/, /_vti_bin/, /Lists/). Any other web address (a page
+                // of Highspot's, cvshealth.highspot.com/items/…) is a link that works as it is, not a site to point elsewhere.
+                if (!h.Contains("sharepoint") && !Regex.IsMatch(u.AbsolutePath, @"/(sites|teams|personal|_layouts|_api|_vti_bin|Lists)(/|$)", RegexOptions.IgnoreCase)) continue;
                 var site = Regex.Replace(u.GetLeftPart(UriPartial.Path), @"/(Lists|_layouts|_api|_vti_bin|Shared%20Documents|SitePages|Pages|Forms)(/.*)?$", "", RegexOptions.IgnoreCase).TrimEnd('/');
                 Add("site", site, item.Name);
             }
@@ -47828,7 +47855,7 @@ public sealed partial class PowerAppsYaml
         var root = new Y("cntForm", Container, Variant: "AutoLayout", Props: new()
         {
             ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutOverflowY", "LayoutOverflow.Scroll"), ("LayoutGap", "8"),
-            ("X", "0"), ("Y", "0"), ("Width", "Parent.Width"), ("Height", "Parent.Height"),
+            ("X", "0"), ("Y", "0"), ("Width", "Parent.Width"), ("Height", "Parent.Height"), ("PaddingRight", "12"), ("PaddingBottom", "16"),   // (fix215w: its scroll bar off the fields' right edge)
         }, Children: rows);
         Settle(root);
         return new List<Y> { root };
@@ -47945,7 +47972,7 @@ public sealed partial class PowerAppsYaml
             if (labels.Count == 0) return;
             foreach (var l in labels) Set(l, "AutoHeight", "true");
             var gap = y.Props.FirstOrDefault(p => p.Key == "LayoutGap").Value ?? "0";
-            Set(y, "Height", string.Join(" + ", y.Children.Select(c => $"If({c.Name}.Visible, {c.Name}.Height, 0)")) + $" + {gap} * {y.Children.Count - 1}");
+            Set(y, "Height", string.Join(" + ", y.Children.Select(c => $"If({c.Name}.Visible, {c.Name}.Height, 0)")) + $" + {gap} * {y.Children.Count - 1}" + (y.Props.Any(p => p.Key == "PaddingTop" && p.Value == "2") ? " + 4" : ""));
         }
         else if (vertical && y.Name.StartsWith("rep_", StringComparison.Ordinal))
         {
@@ -47976,7 +48003,7 @@ public sealed partial class PowerAppsYaml
         {
             ("LayoutDirection", "LayoutDirection.Horizontal"), ("LayoutGap", "16"), ("PaddingLeft", "20"), ("PaddingRight", "20"),
             ("Height", cells.Count == 1 ? $"If({cells[0].Name}.Visible, {cells[0].Name}.Height, 0)" : "Max(" + string.Join(", ", cells.Select(y => $"If({y.Name}.Visible, {y.Name}.Height, 0)")) + ")"),
-            ("LayoutAlignItems", "LayoutAlignItems.Start"),
+            ("LayoutAlignItems", "LayoutAlignItems.Start"), ("LayoutOverflowY", "LayoutOverflow.Hide"),
         }, Children: cells) { Height = cells.Max(y => y.Height) };
     }
 
@@ -48016,7 +48043,8 @@ public sealed partial class PowerAppsYaml
             case NxControlKind.Label:
             case NxControlKind.Image:
             {
-                var props = new List<(string, string)> { ("HtmlText", HtmlFx(c)), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", HtmlHeight(c.Html ?? c.Title)) };
+                // (fix215w) As tall as its text (AutoHeight): an estimate short of it showed a scroll bar in the text.
+                var props = new List<(string, string)> { ("HtmlText", HtmlFx(c)), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", HtmlHeight(c.Html ?? c.Title)), ("AutoHeight", "true") };
                 if (Visible(c) is { } v) props.Add(("Visible", v));
                 return new Y($"html_{n}", Html, Props: props) { Height = HtmlHeightAt(c.Html ?? c.Title, 1300 * c.Span / 12) };
             }
@@ -48030,11 +48058,19 @@ public sealed partial class PowerAppsYaml
                     foreach (var y in inner) y.Props.Add(("Visible", $"!Coalesce(varShut_{n}, false)"));
                     if (c.Collapsed) collapsedGroups.Add(n); else openGroups.Add(n);
                 }
-                var head = new Y($"hdr_{n}", Label, Props: new() { ("Text", fold ? $"If(Coalesce(varShut_{n}, false), \"▸ \", \"▾ \") & {Str(c.Title)}" : Str(c.Title)), ("Height", "36"), ("Size", "16"), ("FontWeight", "FontWeight.Semibold") }) { Height = 36 };
+                // (fix215w) Its title in Nintex's header bar: the theme's header colour behind it, a line under it (the section's
+                // border), its heading's size; the section's border Nintex's (its own colour, else a mid grey) and its fill.
+                var hpx = c.HeaderPx > 0 ? c.HeaderPx : 20;
+                var hh = (int)Math.Ceiling(hpx * 1.25 + 18);
+                var head = new Y($"hdr_{n}", Label, Props: new() { ("Text", fold ? $"If(Coalesce(varShut_{n}, false), \"▸ \", \"▾ \") & {Str(c.Title)}" : Str(c.Title)), ("Height", hh.ToString(CultureInfo.InvariantCulture)), ("Size", Math.Round(hpx * 0.75, 1).ToString(CultureInfo.InvariantCulture)), ("FontWeight", "FontWeight.Semibold"),
+                    ("Fill", form.ThemeHeader ?? "RGBA(237, 235, 233, 1)"), ("Color", "RGBA(50, 50, 50, 1)"), ("PaddingLeft", "20"), ("BorderColor", c.BoxLine ?? "RGBA(160, 160, 160, 1)"), ("BorderThickness", "0") }) { Height = hh };
+                if (c.HeaderAlign is "center" or "right") head.Props.Add(("Align", c.HeaderAlign == "center" ? "Align.Center" : "Align.Right"));
                 if (fold) head.Props.Add(("OnSelect", $"Set(varShut_{n}, !Coalesce(varShut_{n}, false))"));
                 if (!c.NoHeader) inner.Insert(0, head);
                 var h = inner.Sum(y => y.Height) + 8 * inner.Count + 20;
-                var props = new List<(string, string)> { ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "8"), ("FillPortions", Math.Clamp(c.Span, 1, 12).ToString(CultureInfo.InvariantCulture)), ("Height", Stack(inner, 8, 20)), ("BorderThickness", "1"), ("BorderColor", "RGBA(200, 200, 200, 1)") };
+                var props = new List<(string, string)> { ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "8"), ("FillPortions", Math.Clamp(c.Span, 1, 12).ToString(CultureInfo.InvariantCulture)), ("Height", Stack(inner, 8, 20)),
+                    ("BorderThickness", c.NoBorder ? "0" : "1"), ("BorderColor", c.BoxLine ?? "RGBA(160, 160, 160, 1)"), ("PaddingBottom", "12"), ("LayoutOverflowY", "LayoutOverflow.Hide") };
+                if (c.BoxFill is { } sfill) props.Add(("Fill", sfill));
                 if (Visible(c) is { } v) props.Add(("Visible", v));
                 return new Y($"sec_{n}", Container, Variant: "AutoLayout", Props: props, Children: inner) { Height = h };
             }
@@ -48083,7 +48119,9 @@ public sealed partial class PowerAppsYaml
 
     List<(string, string)> CellProps(NxControl c, int height)
     {
-        var p = new List<(string, string)> { ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "4"), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", height.ToString(CultureInfo.InvariantCulture)) };
+        // (fix215w) Its box's border whole: 2 to each side of it (an input against the cell's edge had its border cut off).
+        var p = new List<(string, string)> { ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "4"), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", (height + 4).ToString(CultureInfo.InvariantCulture)),
+            ("PaddingLeft", "2"), ("PaddingRight", "2"), ("PaddingTop", "2"), ("PaddingBottom", "2"), ("LayoutOverflowY", "LayoutOverflow.Hide") };
         if (Visible(c) is { } v) p.Add(("Visible", v));
         return p;
     }
@@ -48563,7 +48601,7 @@ public sealed partial class PowerAppsYaml
                 break;
             case NxControlKind.Lookup when f.LookupList is null:
                 // A lookup that names no list: typed in (an empty list's Selected has no Value: "Name isn't valid").
-                y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("HintText", Str(f.Title)), ("OnChange", On("Self.Text")) });
+                y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("HintText", f.Placeholder is { Length: > 0 } fph2 ? Str(fph2) : "\"\""), ("OnChange", On("Self.Text")) });
                 break;
             case NxControlKind.Lookup:
                 y = new(n, DropDown, Props: new() { ("Items", f.LookupList is { } ll ? $"Distinct({Quote(ll)}, {Quote(f.LookupColumn ?? "Title")})" : "[]"), ("Default", $"ThisItem.{field}"), ("AllowEmptySelection", "true"), ("OnChange", On("Self.Selected.Value")) });
@@ -48578,7 +48616,7 @@ public sealed partial class PowerAppsYaml
                 y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("Mode", "TextMode.MultiLine"), ("OnChange", On("Self.Text")) });
                 break;
             default:
-                y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("HintText", f.Kind == NxControlKind.Email ? "\"name@contoso.com\"" : f.Kind == NxControlKind.Url ? "\"https://\"" : Str(f.Title)), ("OnChange", On("Self.Text")) });
+                y = new(n, TextInput, Props: new() { ("Default", $"ThisItem.{field}"), ("HintText", f.Placeholder is { Length: > 0 } fph ? Str(fph) : "\"\""), ("OnChange", On("Self.Text")) });
                 if (f.MaxLength is > 0 and var ml) y.Props.Add(("MaxLength", ml.ToString(CultureInfo.InvariantCulture)));
                 break;
         }
@@ -49183,12 +49221,11 @@ public sealed partial class PowerAppsYaml
                 return ("ClassicTextualEdit", new($"inp_{n}", TextInput, Props: new() { ("Default", list && c.Column is not null ? $"If(IsBlank({dflt}) && !IsBlank(Location.Latitude), Text(Location.Latitude) & \", \" & Text(Location.Longitude), {dflt})" : "If(IsBlank(Location.Latitude), \"\", Text(Location.Latitude) & \", \" & Text(Location.Longitude))"), ("HintText", "\"latitude, longitude\""), ("Height", "40") }), $"inp_{n}.Text", 110);   // (bound: the device's position while empty, fix184)
             case NxControlKind.Attachments:
                 // Outside a form, the Attachments control adds files (it can't open saved ones): Submit sends them to the flow.
-                return ("ClassicAttachmentsEdit", new($"inp_{n}", Attach, Props: new() { ("Items", "[]"), ("MaxAttachments", "10"), ("Height", "150"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is nothing attached.\""), ("MaxAttachmentsText", "\"No more files can be attached.\""), ("AccessibleLabel", Str(c.Title is { Length: > 0 } at ? at : "Attachments")) }), $"inp_{n}.Attachments", 220);
+                return ("ClassicAttachmentsEdit", new($"inp_{n}", Attach, Props: new() { ("Items", "[]"), ("MaxAttachments", "10"), ("Height", "150"), ("AddAttachmentText", "\"Select files\""), ("NoAttachmentsText", "\"Drag files here or select files\""), ("BorderStyle", "BorderStyle.Dashed"), ("BorderThickness", "1"), ("BorderColor", "RGBA(160, 160, 160, 1)"), ("MaxAttachmentsText", "\"No more files can be attached.\""), ("AccessibleLabel", Str(c.Title is { Length: > 0 } at ? at : "Attachments")) }), $"inp_{n}.Attachments", 220);
             default:
                 var p2 = new List<(string, string)> { ("Default", dflt), ("Height", "40") };
                 if (c.MaxLength is > 0 and var ml) p2.Add(("MaxLength", ml.ToString(CultureInfo.InvariantCulture)));
-                if (c.Kind == NxControlKind.Email) p2.Add(("HintText", "\"name@contoso.com\""));
-                if (c.Kind == NxControlKind.Url) p2.Add(("HintText", "\"https://\""));
+                // (fix215w) No words of the tool's own in the box (name@contoso.com, https://): Nintex's placeholder, or none.
                 return ("ClassicTextualEdit", new($"inp_{n}", TextInput, Props: p2), $"inp_{n}.Text", 110);
         }
     }
