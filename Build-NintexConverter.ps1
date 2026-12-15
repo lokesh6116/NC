@@ -41159,7 +41159,7 @@ public static class NxListColumns
             // (fix215o) Of the columns with that title, the one of the control's kind (two columns called "LOB", a text one and the
             // choice: the choice control was bound to the text one and its radio buttons couldn't hold the value).
             Toolkit.Core.Migration.MField? T(string key) => titleAll.TryGetValue(key, out var all) ? all.FirstOrDefault(x => Fits(c, x.Type)) ?? all[0] : null;
-            var f = byName.GetValueOrDefault(col) ?? T(Key(Decoded(col))) ?? T(Key(col)) ?? T(Key(c.Title));
+            var f = byName.GetValueOrDefault(col) ?? T(Key(Decoded(col))) ?? T(Key(col)) ?? T(Key(c.Title ?? ""));
             // (fix215j) The column's title as the export names it, when the internal name finds another title (a cut, numbered
             // name made in another order on this site): the column of that title.
             if (c.ColumnTitle is { Length: > 0 } ctl0)
@@ -41187,7 +41187,7 @@ public static class NxListColumns
                 if (fit is not null) f = fit;
             }
             // (fix215j) Not found by name or title: the same name or title without its spaces and marks ("Submittedby", "Urgent?").
-            f ??= bySquash.GetValueOrDefault(Squash(Key(Decoded(col)))) ?? bySquash.GetValueOrDefault(Squash(Key(c.Title)));
+            f ??= bySquash.GetValueOrDefault(Squash(Key(Decoded(col)))) ?? bySquash.GetValueOrDefault(Squash(Key(c.Title ?? "")));
             if (f is null) { missing.Add($"{c.Title} ({c.Column})"); c.Column = null; continue; }
             bound++;
             c.Column = f.InternalName;
