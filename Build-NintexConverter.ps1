@@ -3051,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215u";
+    public const string BuildTag = "fix215v";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -39161,7 +39161,7 @@ public static class NacFormReader
             if (Regex.Match(cls, @"\btext-(center|right|left|justify)\b", RegexOptions.IgnoreCase) is { Success: true } am && !style.Contains("text-align", StringComparison.OrdinalIgnoreCase))
                 add.Add($"text-align:{am.Groups[1].Value.ToLowerInvariant()}");
             if (tag.Length == 2 && tag[0] == 'h' && !style.Contains("font-size", StringComparison.OrdinalIgnoreCase))
-                add.Add($"font-size:{tag[1] switch { '1' => 40, '2' => 32, '3' => 28, '4' => 24, '5' => 20, _ => 16 }}px;font-weight:500;line-height:1.2;margin:0 0 8px 0");
+                add.Add($"font-size:{tag[1] switch { '1' => 40, '2' => 32, '3' => 28, '4' => 24, '5' => 20, _ => 16 }}px;font-weight:600;line-height:1.25;margin:0 0 4px 0");
             if (Regex.IsMatch(cls, @"\b(font-weight-bold|fw-bold)\b", RegexOptions.IgnoreCase) && !style.Contains("font-weight", StringComparison.OrdinalIgnoreCase)) add.Add("font-weight:bold");
             if (add.Count == 0) return m.Value;
             var ns = string.Join(";", add);
@@ -44962,11 +44962,7 @@ public sealed partial class PowerAppsYaml
         // Colours chosen in the conversion rules come before the export's (fix175).
         if (NacFormReader.Color(Pick("ThemeColor", "")) is { } themeColor) form.ThemePrimary = themeColor;
         if (NacFormReader.Color(Pick("HeaderColor", "")) is { } headerColor) form.ThemeHeader = headerColor;
-        // (fix215) SharePoint reads at most twelve person, lookup and managed-metadata columns in one request: say so when the
-        // form has more (the browse screen reads only its own columns; the form reads the item's).
-        if (form.List is not null && form.Dataverse is null
-            && form.Controls().Where(c => c.Column is not null && (c.Kind is NxControlKind.Person or NxControlKind.Lookup || c.Terms)).Select(c => c.Column!).Distinct(StringComparer.OrdinalIgnoreCase).Count() is var lk and > 10)
-            output.Notes.Add($"The form has {lk} person, lookup and managed-metadata columns: SharePoint reads at most 12 of them in one request (Created By and Modified By count too). The list screen reads only the columns it shows, so it opens; if opening an item says \"the number of lookup columns it contains exceeds the lookup column threshold\", put some of those fields in a second form over the same item (or show them as text columns).");
+        // (fix215v: SharePoint's lookup column threshold is now handled by LookupThreshold, with its own note.)
         // The steps across the top of a form of several pages keep their own names (StepBar).
         for (var k = 1; k <= form.Pages.Count; k++) { taken.Add($"step{k}"); taken.Add($"stepNo{k}"); taken.Add($"stepTitle{k}"); }
         foreach (var c in form.Controls()) names[c] = Unique(c);
@@ -46385,7 +46381,9 @@ public sealed partial class PowerAppsYaml
             if (ms.Count == 0) break;
             // (fix215h) The block's own size (<p style="font-size: 20px">…): kept on its text, which was measured at the
             // default size (PSS's "Investment Summary" under its heading cut off by the next row).
-            found.AddRange(ms.Select(m => (m.Groups[1].Value.ToLowerInvariant(),
+            // (fix215v) A block set tight (Nintex's heading classes made styles: margin 0, line-height 1.25) measured so: its
+            // browser margins counted made Settlement Authority's yellow and blue bands twice as tall as Nintex's.
+            found.AddRange(ms.Select(m => (m.Groups[1].Value.ToLowerInvariant() + (Regex.IsMatch(m.Groups[2].Value, @"margin\s*:\s*0\b", RegexOptions.IgnoreCase) ? "!" : ""),
                 Regex.Match(m.Groups[2].Value, @"font-size\s*:\s*[^;""']+", RegexOptions.IgnoreCase) is { Success: true } bs
                     ? string.Join("\n", m.Groups[3].Value.Split('\n').Select(x => $"<span style=\"{bs.Value}\">{x}</span>")) : m.Groups[3].Value)));
             text = Regex.Replace(text, leaf, "\n", RegexOptions.IgnoreCase);
@@ -46406,7 +46404,7 @@ public sealed partial class PowerAppsYaml
                 var opens = Regex.Matches(para, @"<(span|font|strong|b|em|i|u)\b[^>]*(font-size|size\s*=)", RegexOptions.IgnoreCase).Count;
                 var closes = Regex.Matches(para, @"</(span|font)>", RegexOptions.IgnoreCase).Count;
                 if (plain.Length == 0) continue;
-                var (fix, line, cw) = tag switch
+                var (fix, line, cw) = tag.TrimEnd('!') switch
                 {
                     "h1" => (28, 44, 17.0),
                     "h2" => (24, 36, 14.5),
@@ -46427,6 +46425,7 @@ public sealed partial class PowerAppsYaml
                     px = Math.Max(px, fs.Groups[1].Value switch { "7" => 48, "6" => 32, "5" => 24, "4" => 18, _ => 16 });
                 if (opens > closes) carried = Math.Max(carried, px);
                 if (px > 0 && px * 1.5 > line) { line = (int)Math.Ceiling(px * 1.5); cw = Math.Max(cw, px * 0.56); fix = Math.Max(fix, (int)(px * 0.6)); }
+                if (tag.EndsWith('!')) { var tpx = Math.Max(px, 16); line = (int)Math.Ceiling(tpx * 1.3); fix = 4; cw = Math.Max(cw, tpx * 0.58); }
                 list.Add((first ? fix : 0, line, plain.Length, cw));
                 first = false;
             }
@@ -46547,12 +46546,12 @@ public sealed partial class PowerAppsYaml
         var kids = new List<Y>();
         // (fix215u) The box filled with its colour to its lines.
         if (c.BoxFill is { } fill)
-            kids.Add(new($"{name}_f", Label, Props: new() { ("Text", "\"\""), ("X", inset.ToString(CultureInfo.InvariantCulture)), ("Y", top ? "9" : "0"), ("Width", $"Parent.Width - {2 * inset}"), ("Height", top ? "1" : "7"), ("Fill", fill) }));
+            kids.Add(new($"{name}_f", Label, Props: new() { ("Text", "\"\""), ("X", inset.ToString(CultureInfo.InvariantCulture)), ("Y", top ? "9" : "0"), ("Width", $"Parent.Width - {2 * inset}"), ("Height", top ? "Parent.Height - 9" : "7"), ("Fill", fill) }));
         kids.AddRange(new Y[]
         {
             new($"{name}_h", Label, Props: new() { ("Text", "\"\""), ("X", inset.ToString(CultureInfo.InvariantCulture)), ("Y", top ? "9" : "6"), ("Width", $"Parent.Width - {2 * inset}"), ("Height", "1"), ("Fill", line) }),
-            new($"{name}_l", Label, Props: new() { ("Text", "\"\""), ("X", inset.ToString(CultureInfo.InvariantCulture)), ("Y", top ? "9" : "0"), ("Width", "1"), ("Height", top ? "1" : "7"), ("Fill", line) }),
-            new($"{name}_r", Label, Props: new() { ("Text", "\"\""), ("X", $"Parent.Width - {inset + 1}"), ("Y", top ? "9" : "0"), ("Width", "1"), ("Height", top ? "1" : "7"), ("Fill", line) }),
+            new($"{name}_l", Label, Props: new() { ("Text", "\"\""), ("X", inset.ToString(CultureInfo.InvariantCulture)), ("Y", top ? "9" : "0"), ("Width", "1"), ("Height", top ? "Parent.Height - 9" : "7"), ("Fill", line) }),
+            new($"{name}_r", Label, Props: new() { ("Text", "\"\""), ("X", $"Parent.Width - {inset + 1}"), ("Y", top ? "9" : "0"), ("Width", "1"), ("Height", top ? "Parent.Height - 9" : "7"), ("Fill", line) }),
         });
         return new Y(name, Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: kids);
     }
@@ -46576,7 +46575,7 @@ public sealed partial class PowerAppsYaml
             var shift = 8 * d;
             foreach (var x in y.Children)
             {
-                if (Regex.IsMatch(x.Name, @"^b[lr]\d+_")) continue;
+                if (Regex.IsMatch(x.Name, @"^(b[lr]\d+|rtx)_")) continue;   // (rtx_: placed by its editor, moved with it)
                 var xi = x.Props.FindIndex(q => q.Item1 == "X");
                 if (xi >= 0) x.Props[xi] = ("X", int.TryParse(x.Props[xi].Item2, out var xv) ? (xv + shift).ToString(CultureInfo.InvariantCulture) : $"({x.Props[xi].Item2}) + {shift}");
                 var wi = x.Props.FindIndex(q => q.Item1 == "Width");
@@ -46724,7 +46723,7 @@ public sealed partial class PowerAppsYaml
                 if (int.TryParse(props[ci].Item2, out var ch)) props[ci] = ("Height", (ch + bh - oh).ToString(CultureInfo.InvariantCulture));
             }
             var fi = bar.FindIndex(p => p.Item1 == "FontWeight");
-            if (fi >= 0) bar[fi] = ("FontWeight", "FontWeight.Normal");
+            if (fi >= 0) bar[fi] = ("FontWeight", "FontWeight.Semibold");
         }
         // (fix215t) Its title where Nintex puts it (centred or right), the chevron's room kept on the left.
         if (c.HeaderAlign is "center" or "right")
@@ -46914,7 +46913,9 @@ public sealed partial class PowerAppsYaml
         card.Children.Insert(card.Children.IndexOf(view) + 1, new Y($"rtx_{n}", Button, Props: new()
         {
             ("Text", "\"⤢\""), ("Tooltip", "\"Open in a larger editor\""),
-            ("X", $"({Get(rte, "X") ?? "30"}) + ({Get(rte, "Width") ?? "Parent.Width - 60"}) - 34"), ("Y", $"({Get(rte, "Y") ?? "40"}) + 4"), ("Width", "30"), ("Height", "30"),
+            // (fix215v) Placed by the editor itself, wherever later passes move or narrow it (in a nested box its X and width
+            // change after this: the arrow stood off its corner), at the right of its toolbar, inside its frame.
+            ("X", $"inp_{n}.X + inp_{n}.Width - 36"), ("Y", $"inp_{n}.Y + 6"), ("Width", "30"), ("Height", "30"),
             ("Size", "16"), ("Color", "RGBA(50, 50, 50, 1)"), ("Fill", "RGBA(255, 255, 255, 1)"), ("HoverFill", "RGBA(243, 242, 241, 1)"), ("HoverColor", TitleFill),
             ("PressedFill", "RGBA(225, 223, 221, 1)"), ("PressedColor", "RGBA(50, 50, 50, 1)"), ("BorderThickness", "0"), ("FocusedBorderThickness", "0"),
             ("RadiusTopLeft", "0"), ("RadiusTopRight", "0"), ("RadiusBottomLeft", "0"), ("RadiusBottomRight", "0"), ("PaddingLeft", "0"), ("PaddingRight", "0"),
@@ -46924,6 +46925,53 @@ public sealed partial class PowerAppsYaml
     }
 
     readonly List<string> richExpand = new();
+
+    /// <summary>The most lookup-type columns (people, lookups) the form reads in its own query (SharePoint refuses more than 12).</summary>
+    const int FormLookupCap = 10;
+
+    /// <summary>
+    /// (fix215v) SharePoint's lookup column threshold: a query joining more than 12 lookup-type columns (people, lookups,
+    /// managed metadata) is refused ("The query cannot be completed because the number of lookup columns it contains exceeds
+    /// the lookup column threshold": Settlement Authority's list and form). The form reads its first ten itself; each one past
+    /// them is read in a query of its own (that column only) and saved after the form's own save, in Patches of ten.
+    /// </summary>
+    void LookupThreshold(Y frm)
+    {
+        if (!ListForm || form.Dataverse is not null) return;
+        var cols = form.Controls().Where(c => c.Column is { Length: > 0 } && (c.Kind == NxControlKind.Person || c.Terms || c.Kind == NxControlKind.Lookup && !TextBacked(c)))
+            .Select(c => c.Column!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        foreach (var k in frm.Children.Where(k => k.Control == Card))
+            if (k.Props.FirstOrDefault(p => p.Item1 == "DataField").Item2 is { } df && Regex.Match(df, @"^""(Author|Editor|Created By|Modified By)""$", RegexOptions.IgnoreCase) is { Success: true } pm && !cols.Contains(pm.Groups[1].Value, StringComparer.OrdinalIgnoreCase))
+                cols.Insert(0, pm.Groups[1].Value);
+        if (cols.Count <= FormLookupCap) return;
+        var over = cols.Skip(FormLookupCap).Where(col => frm.Children.Any(k => k.Control == Card && k.Props.Any(p => p.Item1 == "DataField" && p.Item2 == Str(col)))).ToList();
+        if (over.Count == 0) return;
+        var saves = new List<string>();
+        foreach (var col in over)
+        {
+            var q = Quote(col);
+            var read = $"LookUp(ShowColumns({DataSource}, ID, {q}), ID = frmMain.Item.ID).{q}";
+            var pat = new Regex($@"\b(ThisItem|varItem|frmMain\.Item)\.{Regex.Escape(q)}(?![\w'])");
+            void Walk(Y y)
+            {
+                for (var i = 0; i < y.Props.Count; i++)
+                    if (pat.IsMatch(y.Props[i].Item2)) y.Props[i] = (y.Props[i].Item1, pat.Replace(y.Props[i].Item2, read));
+                foreach (var ch in y.Children) Walk(ch);
+            }
+            foreach (var card in frm.Children.Where(k => k.Control == Card)) Walk(card);
+            foreach (var card in frm.Children.Where(k => k.Control == Card && k.Props.Any(p => p.Item1 == "DataField" && p.Item2 == Str(col))))
+            {
+                var di = card.Props.FindIndex(p => p.Item1 == "DataField");
+                card.Props[di] = ("DataField", "\"\"");
+                saves.Add($"{q}: {card.Name}.Update");
+            }
+        }
+        var patches = saves.Chunk(FormLookupCap).Select(ch => $"Patch({DataSource}, {{ID: Self.LastSubmit.ID}}, {{{string.Join(", ", ch)}}})").ToList();
+        var oi = frm.Props.FindIndex(p => p.Item1 == "OnSuccess");
+        var save = $"If(!IsBlank(Self.LastSubmit.ID), {string.Join("; ", patches)}); ";
+        if (oi >= 0) frm.Props[oi] = ("OnSuccess", save + frm.Props[oi].Item2); else frm.Props.Add(("OnSuccess", save));
+        output.Notes.Add($"The form uses {cols.Count} people / lookup columns; SharePoint refuses a query of more than 12 (its lookup column threshold). The form reads {FormLookupCap} of them itself, and {string.Join(", ", over.Select(x => $"“{x}”"))} each in a query of its own, saved just after the form's own save.");
+    }
 
     /// <summary>(fix215t) The larger editor's dialog, over the form, for the rich text fields' expand arrows.</summary>
     void RichDialog(List<Y> screen)
@@ -47278,6 +47326,7 @@ public sealed partial class PowerAppsYaml
                     ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1"), ("Fill", "RGBA(255, 255, 255, 1)"), ("Tooltip", "\"Press to sign again\""), ("AccessibleLabel", "\"The signature (press to sign again)\""),
                 }));
             }
+        LookupThreshold(frm);
         int row = -1, used = 12, at = 0;
         var place = new Dictionary<string, (int Row, int At)>(StringComparer.Ordinal);
         foreach (var card in frm.Children.Where(k => k.Control == Card))
