@@ -3051,7 +3051,7 @@ public static class Program
     }
 
     /// <summary>The build, shown in Settings (fix215: which one is running).</summary>
-    public const string BuildTag = "fix215q";
+    public const string BuildTag = "fix215r";
     /// <summary>The pages are in the app's own window (SharePoint can be signed in to there).</summary>
     public static bool WindowOpen { get; set; }
     static readonly string Version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -46764,7 +46764,9 @@ public sealed partial class PowerAppsYaml
             // name is the address's last part: the file or page it opens ("0648 Fazal - Update Inv….xlsx"), decoded.
             ("Text", LinkName("Parent.Default")), ("X", "30"), ("Y", y0.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"), ("Height", line.ToString(CultureInfo.InvariantCulture)),
             ("Size", size), ("Underline", "true"), ("Color", "RGBA(0, 120, 212, 1)"), ("HoverColor", "RGBA(0, 90, 158, 1)"), ("Wrap", "false"),
-            ("OnSelect", "If(!IsBlank(Parent.Default), Launch(Parent.Default))"), ("Visible", "Parent.DisplayMode = DisplayMode.View"),
+            // (fix215r) Pressable while the card reads (the client: the link showed but didn't open): a control in a card in View
+            // mode takes no presses unless its own DisplayMode is Edit, as the files' gallery (fix197).
+            ("OnSelect", "If(!IsBlank(Parent.Default), Launch(Parent.Default))"), ("Visible", "Parent.DisplayMode = DisplayMode.View"), ("DisplayMode", "DisplayMode.Edit"),
             ("Tooltip", "Coalesce(Parent.Default, \"\")"), ("AccessibleLabel", "\"Open link\""),
         }));
         if (int.TryParse(Get(card, "Height"), out var h)) Set(card, "Height", $"If(Parent.DisplayMode = DisplayMode.View, {h}, {h + extra})");
